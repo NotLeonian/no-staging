@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 unset CDPATH
 
 refuse() {
@@ -59,6 +59,7 @@ while [[ -n $existing && ! -e $existing ]]; do
 done
 cd -P -- "${existing:-/}"
 check_ancestors "$PWD" "$source_dir"
+check_ancestors "$PWD" "$source_dir/agents"
 
 # Resolve the actual install parent before inspecting or replacing its contents.
 mkdir -p -- "${destination%/*}"
@@ -78,6 +79,26 @@ if ! parent_id=$(identity . 2>/dev/null); then
     stat_format=-f
     parent_id=$(identity .) || refuse 'Cannot read device and inode numbers with stat.'
 fi
+source_id=$(identity "$source_dir")
+source_agents_id=$(identity "$source_dir/agents")
+
+# Read regular files through stdin so the digest is independent of the name.
+# Never open a symlink target, FIFO or device to compute a fingerprint.
+fingerprint() {
+    local digest
+    if [[ -L $1 || ! -f $1 ]]; then
+        printf '%s\n' '-'
+        return 0
+    fi
+    if command -v sha256sum >/dev/null; then
+        digest=$(sha256sum < "$1") || return 1
+    else
+        digest=$(shasum -a 256 < "$1") || return 1
+    fi
+    digest=${digest%%[[:space:]]*}
+    [[ $digest =~ ^[[:xdigit:]]{64}$ ]] || return 1
+    printf '%s\n' "$digest"
+}
 
 # Linux bind mounts can share a device number. Compare kernel mount IDs
 # instead of interpreting version-dependent mountpoint exit codes.
@@ -105,14 +126,21 @@ check_mount() {
 # Check each directory before listing its immediate children. Only the
 # locked scan records entries for cleanup, in parent-before-child order.
 inspect_tree() {
-    local root=$1 mode=$2 i directory entry id
+    local root=$1 mode=$2 i directory entry id relative digest count=0
     local -a directories=("$root") directory_ids=("$checked_id")
     for ((i=0; i<${#directories[@]}; i++)); do
         directory=${directories[i]}
         [[ ! -L $directory && -d $directory ]] || return 1
         [[ $(identity "$directory") == "${directory_ids[i]}" ]] || return 1
         check_mount "$directory" "${directory_ids[i]}" || return 1
-        if ! find -P "$directory" -mindepth 1 -maxdepth 1 -print0 > "$work/entries"; then
+        # The source itself may be a bind mount of an ordinary directory here.
+        if [[ ${directory_ids[i]} == "$source_id" || ${directory_ids[i]} == "$source_agents_id" ]]; then
+            printf 'The source and destination overlap at %s.\n' "$directory" >&2
+            return 1
+        fi
+        # Use a stable, NUL-delimited order for comparing complete inventories.
+        if ! find -P "$directory" -mindepth 1 -maxdepth 1 -print0 |
+            LC_ALL=C sort -z > "$work/entries"; then
             printf 'Could not inspect %s.\n' "$directory" >&2
             return 1
         fi
@@ -128,13 +156,24 @@ inspect_tree() {
             else
                 check_mount "$entry" "$id" || return 1
             fi
+            relative=${entry#"$root"/}
             if [[ $mode == record ]]; then
-                paths+=("${entry#"$root"/}")
+                if ! digest=$(fingerprint "$entry"); then
+                    printf 'Could not calculate the checksum of %s.\n' "$entry" >&2
+                    return 1
+                fi
+                paths+=("$relative")
                 ids+=("$id")
                 parents+=("${directory_ids[i]}")
+                fingerprints+=("$digest")
+            elif [[ $mode == verify ]]; then
+                (( count < ${#paths[@]} )) || return 1
+                [[ $relative == "${paths[count]}" && $id == "${ids[count]}" ]] || return 1
+                ((count+=1))
             fi
         done < "$work/entries"
     done
+    [[ $mode != verify || $count == "${#paths[@]}" ]]
 }
 
 check_destination() {
@@ -163,6 +202,7 @@ locked=0
 paths=()
 ids=()
 parents=()
+fingerprints=()
 
 move_previous() (
     cd -P -- "$destination" || return 1
@@ -189,9 +229,10 @@ restore_previous() {
 # A writer can replace the file between stat and mv. Check the actual file
 # in a private directory before unlinking it, and put it back on failure.
 remove_file() {
-    local name=$1 expected=$2 moved=$work/removing/${1##*/}
+    local name=$1 expected=$2 digest=$3 moved=$work/removing/${1##*/}
     mv -n -- "$name" "$work/removing/" || return 1
-    if [[ $(identity "$moved") == "$expected" ]] && rm -f -- "$moved"; then
+    if [[ $(identity "$moved") == "$expected" && $(fingerprint "$moved") == "$digest" ]] &&
+        rm -f -- "$moved"; then
         return 0
     fi
     if ! mv -n -- "$moved" ./ || [[ -e $moved || -L $moved ]]; then
@@ -203,10 +244,13 @@ remove_file() {
 remove_previous() (
     local i entry parent name
     [[ $(identity "$previous") == "$checked_id" ]] || return 1
-    inspect_tree "$previous" check || return 1
-    # Verify parents first and keep the whole backup on any mismatch.
+    inspect_tree "$previous" verify || return 1
+    # Check all contents before deleting anything. A writer can edit an open
+    # file without changing its device or inode, even after the rename.
     for ((i=0; i<${#paths[@]}; i++)); do
-        [[ $(identity "$previous/${paths[i]}") == "${ids[i]}" ]] || return 1
+        entry=$previous/${paths[i]}
+        [[ $(identity "$entry") == "${ids[i]}" ]] || return 1
+        [[ $(fingerprint "$entry") == "${fingerprints[i]}" ]] || return 1
     done
     mkdir -- "$work/removing" || return 1
     # Remove children before their parents.
@@ -223,7 +267,7 @@ remove_previous() (
         if [[ ! -L $name && -d $name ]]; then
             rmdir -- "$name" || return 1
         else
-            remove_file "$name" "${ids[i]}" || return 1
+            remove_file "$name" "${ids[i]}" "${fingerprints[i]}" || return 1
         fi
     done
     rmdir -- "$work/removing" || return 1

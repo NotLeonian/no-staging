@@ -930,6 +930,31 @@ class StandaloneInstallationTests(unittest.TestCase):
                 self.assertTrue((root / ".git/HEAD").is_file())
                 self.assertTrue((root / SKILL.relative_to(ROOT) / "SKILL.md").is_file())
 
+    def test_installer_rejects_a_nested_directory_aliased_at_the_source(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        source = root / SKILL.relative_to(ROOT)
+        for alias in (source, source / "agents"):
+            with self.subTest(alias=alias):
+                home = self.base / alias.name
+                destination = home / ".agents/skills" / NAME
+                self.create_previous_installation(destination)
+                (destination / "shared").mkdir()
+                # Model a bind mount at the source, not the scanned destination.
+                info = alias.stat()
+                stub = self.base / "stat"
+                stub.write_text(
+                    '#!/bin/bash\n'
+                    'if [[ ${!#} == */no-staging/shared ]]; then\n'
+                    f'    echo {info.st_dev}:{info.st_ino}\n'
+                    'else\n    command -p stat "$@"\nfi\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                error = self.assert_installation_refused(root, home)
+                self.assertIn("overlap", error)
+                self.assert_previous_installation(destination)
+
     def test_installer_protects_nested_git_entries(self) -> None:
         root = self.base / "checkout"
         self.create_checkout(root)
@@ -1193,6 +1218,98 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.assertEqual(
             (destination / "SKILL.md").read_bytes(), self.skill_files["SKILL.md"]
         )
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_backup_additions_during_publication_preserve_the_whole_backup(
+        self,
+    ) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ ${!#} == "$HOME/.agents/skills/" ]]; then\n'
+            '    for old in "$HOME"/.agents/skills/.no-staging.*/previous/no-staging; do\n'
+            '        echo edits > "$old/agents/notes.txt"\n'
+            '    done\n'
+            'fi\ncommand -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (backup,) = destination.parent.glob(f"*/previous/{NAME}")
+        self.assertIn(str(backup), result.stderr)
+        self.assert_previous_installation(backup)
+        self.assertEqual((backup / "agents/notes.txt").read_bytes(), b"edits\n")
+        for name, content in self.skill_files.items():
+            self.assertEqual((destination / name).read_bytes(), content)
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_unverified_checksums_do_not_replace_the_previous_installation(
+        self,
+    ) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        stub = self.base / "sha256sum"
+        for response in ("exit 1", "echo invalid"):
+            with self.subTest(response=response):
+                stub.write_text(f"#!/bin/sh\n{response}\n", encoding="utf-8")
+                stub.chmod(0o755)
+                result = self.run_installer(root, home)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("checksum", result.stderr)
+                self.assertEqual(list(destination.parent.iterdir()), [destination])
+                self.assert_previous_installation(destination)
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_backup_cleanup_preserves_in_place_edits(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        # Keep a descriptor open across the rename and overwrite the same
+        # number of bytes. Neither the inode nor the file size changes.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ ${!#} == */previous/ && -e $HOME/early ]]; then\n'
+            '    exec 3<>"$HOME/.agents/skills/no-staging/SKILL.md"\n'
+            'elif [[ ${!#} == */removing/ && -f ./SKILL.md && ! -e $HOME/early ]]; then\n'
+            '    exec 3<>./SKILL.md\n'
+            'else\n    command -p mv "$@"\n    exit 0\nfi\n'
+            'command -p mv "$@"\n'
+            'printf "modified version" >&3\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        for timing in ("early", "late"):
+            with self.subTest(timing=timing):
+                home = self.base / timing
+                destination = home / ".agents/skills" / NAME
+                self.create_previous_installation(destination)
+                (home / timing).touch()
+                original = (destination / "SKILL.md").stat()
+                result = self.run_installer(root, home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Warning", result.stderr)
+                (backup,) = destination.parent.glob(f"*/previous/{NAME}")
+                self.assertIn(str(backup), result.stderr)
+                edited = backup / "SKILL.md"
+                self.assertTrue(os.path.samestat(original, edited.stat()))
+                self.assertEqual(edited.read_bytes(), b"modified version")
+                if timing == "early":
+                    self.assertEqual(
+                        (backup / "agents/openai.yaml").read_bytes(),
+                        self.skill_files["agents/openai.yaml"],
+                    )
+                for name, content in self.skill_files.items():
+                    self.assertEqual((destination / name).read_bytes(), content)
 
     @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
     def test_installer_restores_previous_version_if_backup_scan_fails(self) -> None:

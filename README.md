@@ -87,23 +87,30 @@ symlink targets and stops if it finds a `.git` entry or a mount point,
 or if it cannot complete the scan. Move nested checkouts outside the
 destination and unmount any files or directories mounted there before retrying.
 
-The installer accepts both GNU and BSD `stat` syntax. On Linux, checking
-an existing installation requires `findmnt` from util-linux and access
-to `/proc/self/mountinfo`. The installer compares mount IDs to detect
-bind mounts even within the same filesystem.
+The installer accepts both GNU and BSD `stat` syntax. To check for overlap,
+it compares each directory in the installation with the source skill
+directory and its `agents/` subdirectory. This also catches a directory
+bind-mounted at the source. On Linux, checking an existing installation
+requires `findmnt` from util-linux and access to `/proc/self/mountinfo`.
+The installer compares mount IDs to detect bind mounts even within the
+same filesystem.
 
 During an update, the installer records the device and inode numbers of
-the old directory and its contents. It moves the directory aside, verifies
-that it moved the directory it inspected, and scans it again. If a check
-fails or the installer cannot verify that the new skill is in place, it
-tries to restore the old directory without overwriting a competing
-installation. If restoration fails, it reports the backup location.
+the old directory and its contents. It uses `sort -z` to order paths and
+`sha256sum` or `shasum -a 256` to record a SHA-256 checksum for each regular
+file. It moves the directory aside, verifies that it moved the directory
+it inspected, and scans it again. If a check fails or the installer cannot
+verify that the new skill is in place, it tries to restore the old directory
+without overwriting a competing installation. If restoration fails, it
+reports the backup location.
 
-After a successful update, the installer scans the backup once more.
-It checks each entry and its parent against the recorded identities
-before removal and deletes directories only when empty. If a check fails
-or the installer detects a new or replaced entry, it stops cleanup and
-reports where to find the remaining files.
+Before deleting anything from the backup, the installer compares the full
+list of paths, device and inode numbers, and checksums with the original
+records. If it detects a change, it keeps the entire backup. During cleanup
+it rechecks each entry and its parent, verifies each regular file's checksum
+again just before deletion, and removes directories only when empty.
+If a check fails during cleanup, the installer stops and reports where
+to find the remaining files.
 
 The source files `SKILL.md` and `agents/openai.yaml` must be regular files.
 Neither the files nor the directories on their paths starting at `plugin/`
