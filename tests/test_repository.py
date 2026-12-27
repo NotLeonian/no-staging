@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import subprocess
 import tomllib
 import unicodedata
@@ -25,13 +26,20 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "no-staging"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
-STANDALONE_INSTALL = (
-    f'skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"\n'
-    'test -f "$skill/SKILL.md" &&\n'
-    '  test -f "$skill/agents/openai.yaml" &&\n'
-    '  mkdir -p "$HOME/.agents/skills" &&\n'
-    '  ln -s "$skill" "$HOME/.agents/skills/"'
-)
+STANDALONE_INSTALL = f"""\
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *)
+    skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+esac"""
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
 MARKETPLACE_PATH = ROOT / ".agents" / "plugins" / "marketplace.json"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
@@ -849,8 +857,7 @@ class RepositoryStructureTests(unittest.TestCase):
                 self.assert_plugin_contents(root, {manifest})
 
 
-@unittest.skipUnless(os.name == "posix", "Requires POSIX symbolic links")
-class StandaloneInstallationTests(unittest.TestCase):
+class StandaloneInstallationCase(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.home = base / "test home"
@@ -862,18 +869,44 @@ class StandaloneInstallationTests(unittest.TestCase):
         (self.source / "agents/openai.yaml").write_bytes(b"original policy")
         self.destination = self.home / ".agents/skills" / NAME
 
-    def install(self) -> subprocess.CompletedProcess[str]:
+    def install(
+        self, shell: str = "/bin/sh", setup: str = ""
+    ) -> subprocess.CompletedProcess[bytes]:
         # Only run the fixed commands checked against both READMEs.
+        env = {"HOME": str(self.home), "PATH": os.defpath}
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ["SystemRoot"]
+            env["PATH"] = str(Path(shell).parent)
         return subprocess.run(
-            ["/bin/sh", "-c", STANDALONE_INSTALL],
+            [shell],
+            input=(setup + STANDALONE_INSTALL + "\n").encode(),
             cwd=self.checkout,
             check=False,
-            env={"HOME": str(self.home), "PATH": os.defpath},
+            env=env,
             capture_output=True,
-            text=True,
             timeout=10,
         )
 
+
+class GitBashInstallationTests(StandaloneInstallationCase):
+    def test_git_bash_recommends_the_plugin_before_creating_files(self) -> None:
+        if os.name == "nt":
+            git = shutil.which("git")
+            if not git:
+                self.fail("Git is required to run the repository tests")
+            bash = Path(git).resolve().parent.parent / "usr/bin/bash.exe"
+            if not bash.is_file():
+                self.skipTest("Git Bash is not installed alongside Git")
+            result = self.install(shell=str(bash))
+        else:
+            result = self.install(setup="uname() { echo MINGW64_NT-10.0; }\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"plugin", result.stderr)
+        self.assertFalse(self.destination.parent.exists())
+
+
+@unittest.skipUnless(os.name == "posix", "Requires POSIX symbolic links")
+class StandaloneInstallationTests(StandaloneInstallationCase):
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)

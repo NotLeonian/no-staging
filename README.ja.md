@@ -29,8 +29,8 @@
 ## インストール
 
 リポジトリは `~/.agents/skills/` の外にクローンしてください。
-プラグインをインストールするか、スキルだけをインストールするかを選んでください。
-以下は Bash や Zsh で実行する例です。
+Windows で Codex を実行する場合は、PowerShell で[プラグイン](#プラグインをインストールする)をインストールしてください。
+macOS や Linux では、Bash や Zsh でプラグインをインストールするか、スキルだけをインストールするかを選べます。
 
 ```console
 git clone https://github.com/NotLeonian/no-staging.git
@@ -59,9 +59,15 @@ codex plugin add no-staging@no-staging
 
 ### スキルだけをインストールする
 
+この手順は、シェルと Codex が同じホームディレクトリを使う POSIX 環境向けです。
+WSL を使う場合は、シェルと Codex を同じディストリビューションで実行してください。
+
+Windows で Codex を実行する場合や、シンボリックリンクを作成できない場合は、[プラグイン](#プラグインをインストールする)を使ってください。
+Git Bash では、既定の設定で `ln -s` を実行すると[ディレクトリがコピーされます](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)。
+そのため、リポジトリを更新しても、コピーしたスキルには変更が反映されません。
+
 スキルのディレクトリを指すシンボリックリンクを作成すると、Codex はリポジトリ内の `SKILL.md` と `agents/openai.yaml` を直接読み込みます。
 `agents/openai.yaml` には、スキルが自動で選択されないようにする設定があります。
-シンボリックリンクを作成できない場合は、プラグインを使ってください。
 
 `~/.agents/skills/no-staging/` にスキルをコピーしたり、リポジトリをクローンしたりしている場合は、先にそのディレクトリを `~/.agents/skills/` の外に移してください。
 手元で編集したファイルや `.git/` を残すため、移動先には未使用のパスを指定し、ディレクトリごと移します。
@@ -73,11 +79,19 @@ codex plugin add no-staging@no-staging
 すでに目的のスキルにリンクしている場合は、この手順を省略してください。
 
 ```console
-skill="$PWD/plugin/skills/no-staging"
-test -f "$skill/SKILL.md" &&
-  test -f "$skill/agents/openai.yaml" &&
-  mkdir -p "$HOME/.agents/skills" &&
-  ln -s "$skill" "$HOME/.agents/skills/"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *)
+    skill="$PWD/plugin/skills/no-staging"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+esac
 ```
 
 リポジトリを同じ場所で更新すると、新しい Codex スレッドで更新後のスキルを使えます。

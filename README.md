@@ -25,8 +25,9 @@ The restriction applies even to temporary staging.
 
 ## Installation
 
-Clone the repository outside `~/.agents/skills/` and choose either the
-plugin or the standalone skill. The examples use Bash or Zsh.
+Clone the repository outside `~/.agents/skills/`. If you run Codex on Windows,
+install the [plugin](#plugin) using PowerShell. On macOS and Linux, use Bash
+or Zsh to install either the plugin or the standalone skill.
 
 ```console
 git clone https://github.com/NotLeonian/no-staging.git
@@ -56,9 +57,17 @@ codex plugin add no-staging@no-staging
 
 ### Standalone skill
 
+Use these commands only in a POSIX environment where your shell and Codex
+share the same home directory. If you use WSL, run both in the same WSL
+distribution.
+
+If you run Codex on Windows or cannot create symbolic links, use the
+[plugin](#plugin). By default,
+[Git Bash copies the directory](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)
+when you run `ln -s`, so updates to the checkout would not reach Codex.
+
 Link the skill directory so Codex reads `SKILL.md` and the explicit
 invocation policy in `agents/openai.yaml` directly from the checkout.
-If you cannot create symbolic links, use the plugin.
 
 If you previously copied the skill or cloned the repository into
 `~/.agents/skills/no-staging/`, move that directory to an
@@ -73,11 +82,19 @@ untouched. Skip this step if the link already points to the intended
 skill directory.
 
 ```console
-skill="$PWD/plugin/skills/no-staging"
-test -f "$skill/SKILL.md" &&
-  test -f "$skill/agents/openai.yaml" &&
-  mkdir -p "$HOME/.agents/skills" &&
-  ln -s "$skill" "$HOME/.agents/skills/"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *)
+    skill="$PWD/plugin/skills/no-staging"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+esac
 ```
 
 To update the skill, update the checkout in place and start a new Codex
