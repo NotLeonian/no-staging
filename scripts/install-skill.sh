@@ -99,8 +99,53 @@ previous=$work/previous/no-staging
 lock=$PWD/.no-staging.lock
 locked=0
 
+# Keep the prepared directory as the working directory so we can verify its
+# identity after the rename. A skipped mv can still return success.
+publish() (
+    local parent=$PWD
+    cd -P -- "$prepared" || return 1
+    mv -n -- "$prepared" "$parent/" &&
+        [[ ! -e $prepared && ! -L $prepared && ! -L $destination && . -ef $destination ]]
+)
+
 restore_previous() {
-    [[ ! -e $destination && ! -L $destination ]] && mv -- "$previous" "$PWD/"
+    [[ ! -e $destination && ! -L $destination ]] &&
+        mv -n -- "$previous" "$PWD/" &&
+        [[ ! -e $previous && ! -L $previous ]]
+}
+
+remove_previous() (
+    local entry parent name
+    # Record children before parents. A writer with an open directory can
+    # still add names after the last check, so never remove a tree recursively.
+    find -P "$previous" -depth -print0 > "$work/entries" || return 1
+    check_for_checkouts "$previous" || return 1
+    while IFS= read -r -d '' entry; do
+        parent=${entry%/*}
+        name=./${entry##*/}
+        # Work relative to the physical parent, not through a substituted link.
+        cd -P -- "$parent" && [[ $PWD == "$parent" ]] || return 1
+        if [[ ! -L $name && -d $name ]]; then
+            rmdir -- "$name" || return 1
+        else
+            rm -f -- "$name" || return 1
+        fi
+    done < "$work/entries"
+    [[ ! -e $previous && ! -L $previous ]]
+)
+
+remove_work() {
+    # Only a failed, unpublished transfer may need recursive removal.
+    if (( $1 != 0 )) && [[ -d $prepared ]]; then
+        rm -rf -- "$prepared" || return 1
+    fi
+    if [[ -d $work/previous ]]; then
+        rmdir -- "$work/previous" || return 1
+    fi
+    if [[ -f $work/entries ]]; then
+        rm -f -- "$work/entries" || return 1
+    fi
+    rmdir -- "$work"
 }
 
 cleanup() {
@@ -108,11 +153,10 @@ cleanup() {
     trap '' HUP INT TERM
     if (( status != 0 )) && [[ -e $previous || -L $previous ]] && ! restore_previous; then
         printf 'Could not restore the previous installation. It remains at %s.\n' "$previous" >&2
-    elif (( status == 0 )) && [[ -d $previous ]] && ! check_for_checkouts "$previous"; then
-        # A process with an open directory can still write to it after a rename.
+    elif (( status == 0 )) && [[ -d $previous ]] && ! remove_previous; then
         printf 'Installed %s successfully.\n' "$destination" >&2
         printf 'Warning: Kept the backup at %s for inspection.\n' "$previous" >&2
-    elif ! rm -rf -- "$work"; then
+    elif ! remove_work "$status"; then
         if (( status == 0 )); then
             printf 'Installed %s successfully.\n' "$destination" >&2
         fi
@@ -146,5 +190,4 @@ if [[ -d $destination ]]; then
     check_for_checkouts "$previous" ||
         refuse 'Cannot safely replace the previous installation.'
 fi
-# Pass the parent to mv so it never appends a name inside an existing skill.
-mv -- "$prepared" "$PWD/"
+publish || refuse 'Could not move the prepared skill into place.'

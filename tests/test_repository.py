@@ -1200,6 +1200,48 @@ class StandaloneInstallationTests(unittest.TestCase):
                     self.assert_previous_installation(destination)
 
     @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_detects_a_skipped_move_even_if_mv_returns_success(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        # Declining an overwrite prompt can leave the source in place with status 0.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ ${!#} == "$HOME/.agents/skills/" && ! -e $HOME/skipped ]]; then\n'
+            '    touch "$HOME/skipped"\n'
+            '    if [[ -e $HOME/compete ]]; then\n'
+            '        mkdir "$HOME/.agents/skills/no-staging"\n'
+            '        touch "$HOME/.agents/skills/no-staging/marker"\n'
+            '    fi\n'
+            '    exit 0\n'
+            'fi\ncommand -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        for competing in (False, True):
+            with self.subTest(competing=competing):
+                home = self.base / f"home-{competing}"
+                parent = home / ".agents/skills"
+                destination = parent / NAME
+                self.create_previous_installation(destination)
+                if competing:
+                    (home / "compete").touch()
+
+                result = self.run_installer(root, home)
+                self.assertTrue((home / "skipped").exists(), result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                if competing:
+                    self.assertEqual(
+                        list(destination.iterdir()), [destination / "marker"]
+                    )
+                    (backup,) = parent.glob(f"*/previous/{NAME}")
+                    self.assertIn(str(backup), result.stderr)
+                    self.assert_previous_installation(backup)
+                else:
+                    self.assertEqual(list(parent.iterdir()), [destination])
+                    self.assert_previous_installation(destination)
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
     def test_competing_installer_cannot_publish_during_rename(self) -> None:
         root = self.base / "checkout"
         home = self.base / "home"
@@ -1250,6 +1292,40 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.assertEqual(list(destination.parent.iterdir()), [destination])
 
     @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_backup_cleanup_preserves_entries_added_after_the_scan(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        # Simulate a writer holding the old agents directory open until deletion.
+        stub = self.base / "rm"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ ! -e $HOME/written ]]; then\n'
+            '    for old in "$HOME"/.agents/skills/.no-staging.*/previous/no-staging; do\n'
+            '        mkdir "$old/agents/.git"\n'
+            '        echo main > "$old/agents/.git/HEAD"\n'
+            '        echo edits > "$old/agents/notes.txt"\n'
+            '    done\n'
+            '    touch "$HOME/written"\n'
+            'fi\ncommand -p rm "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((home / "written").exists(), result.stderr)
+        self.assertIn("Warning", result.stderr)
+        (backup,) = destination.parent.glob(f"*/previous/{NAME}")
+        self.assertIn(str(backup), result.stderr)
+        self.assertEqual((backup / "agents/.git/HEAD").read_bytes(), b"main\n")
+        self.assertEqual((backup / "agents/notes.txt").read_bytes(), b"edits\n")
+        for name, content in self.skill_files.items():
+            self.assertEqual((destination / name).read_bytes(), content)
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
     def test_backup_cleanup_failure_reports_success_and_remaining_files(self) -> None:
         root = self.base / "checkout"
         home = self.base / "home"
@@ -1276,7 +1352,8 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.create_checkout(root)
         result = self.run_installer(root, home)
         self.assertEqual(result.returncode, 0, result.stderr)
-        stale = destination / "agents/stale.txt"
+        stale = destination / "agents/old files/stale\nnotes.txt"
+        stale.parent.mkdir()
         stale.touch()
         # A stale link to the checkout can be removed without traversing it.
         init_fixture_repository(root)
@@ -1289,6 +1366,7 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists())
         self.assertFalse(link.is_symlink())
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
         self.assertTrue((root / ".git/HEAD").is_file())
         for name, content in self.skill_files.items():
             self.assertEqual((destination / name).read_bytes(), content)

@@ -87,11 +87,17 @@ cannot complete the scan, it stops. Move any nested checkouts outside the
 destination before retrying.
 
 During an update, the installer moves the old directory aside and scans
-it again before putting the new skill in place. If it finds a `.git` entry,
-cannot complete the scan, or cannot move the new skill into place, it tries
-to restore the old directory. If restoration fails, it reports the backup
-location. Before deleting the backup, it checks once more and keeps the
-backup with a warning if it finds a `.git` entry or the scan fails.
+it again. If it finds a `.git` entry, cannot complete the scan, or cannot
+verify that the prepared directory is now at the installation path, it
+tries to restore the old directory without overwriting a competing
+installation. If restoration fails, it reports the backup location.
+
+After a successful update, the installer lists the paths in the backup
+and checks once more for `.git`. If it finds a match or the scan fails,
+it keeps the backup and warns you. Otherwise, it removes only the listed
+paths, deleting directories only when empty. If another process adds a
+new path during cleanup, the installer leaves it in place and reports
+where to find the remaining files.
 
 The source files `SKILL.md` and `agents/openai.yaml` must be regular files.
 Neither the files nor the directories on their paths starting at `plugin/`
