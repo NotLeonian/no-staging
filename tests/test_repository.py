@@ -721,14 +721,14 @@ def assert_local_markdown_links_resolve(test_case, documents, repository_root):
             test_case.assertIn(resolved_path, paths)
 
             parsed_target = urlsplit(destination.target)
-            raw_fragment = parsed_target.fragment
+            # Split before decoding so an encoded ":~:" stays part of the anchor.
+            raw_fragment = parsed_target.fragment.partition(":~:")[0]
             decoded_fragment = unquote(raw_fragment)
             fragment_candidates = {raw_fragment, decoded_fragment}
             if (
                 not destination.is_hyperlink
                 or not raw_fragment
                 or any(fragment.casefold() == "top" for fragment in fragment_candidates)
-                or any(":~:text=" in fragment for fragment in fragment_candidates)
                 or not resolved_path.is_file()
                 or resolved_path.suffix.casefold() not in MARKDOWN_DOCUMENT_SUFFIXES
             ):
@@ -2034,6 +2034,7 @@ Setext Heading
 
 <a name="custom anchor"></a>
 <a name="literal%20anchor"></a>
+<a name="literal:~:text=value"></a>
 <a name="one" NAME="two"></a>
 <a name="" name="three"></a>
 """,
@@ -2054,6 +2055,10 @@ Setext Heading
 [source line](target.MD?plain=1#L2)
 [source line range](target.MD?view=source&plain=%31#L1-L4)
 [browser text fragment](target.MD#:~:text=Target%20Section)
+[heading with text directive](target.MD#target-section:~:text=Target)
+[source lines with text directive](target.MD?plain=1#L1-L4:~:text=Target)
+[document top with text directive](target.MD#TOP:~:text=Target)
+[encoded delimiter in anchor](target.MD#literal%3A~%3Atext=value)
 [SVG fragment](asset.svg#symbol)
 ![image fragment](target.MD#not-a-heading)
 <a href="target.MD#target-section">raw HTML link</a>
@@ -2071,6 +2076,8 @@ Setext Heading
 
             broken_targets = (
                 ("target.MD#tesing", "does not match"),
+                ("target.MD#missing-section:~:text=text", "does not match"),
+                ("target.MD#target-section%3A~%3Atext=text", "does not match"),
                 ("target.MD#two", "does not match"),
                 ("target.MD#three", "does not match"),
                 ("#sorce-section", "does not match"),
@@ -2079,6 +2086,7 @@ Setext Heading
                     "does not use a GitHub source line fragment",
                 ),
                 ("target.MD?plain=1#L999", "refers outside"),
+                ("target.MD?plain=1#L999:~:text=text", "refers outside"),
                 ("target.MD?plain=1#L4-L2", "refers outside"),
             )
             for broken_target, error_pattern in broken_targets:

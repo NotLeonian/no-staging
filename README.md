@@ -187,8 +187,10 @@ whitespace, punctuation, markup, and duplicate headings. This is not a live
 comparison with GitHub rendering, so future GitHub changes and uncommon Unicode
 edge cases may differ. GitHub Markdown source-line links such as
 `?plain=1#L10` are checked against the target file's line range instead of its
-heading anchors. Fragments for other file formats and browser text-fragment
-directives such as `#:~:text=example` are outside this check.
+heading anchors. The checker skips fragments for other file formats. In a
+Markdown link such as `#setup:~:text=example` or `?plain=1#L10:~:text=example`,
+it checks the anchor or line number before `:~:` and ignores the browser
+directive that follows.
 
 The checker uses the CommonMark preset in `markdown-it-py` with tables and
 footnotes enabled. It also checks links and images in raw HTML, including

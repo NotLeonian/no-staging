@@ -75,9 +75,12 @@ For Markdown hyperlink targets, nonempty fragments must match a generated
 heading anchor or an explicit `<a name>` custom anchor. The local heading-anchor
 generator implements GitHub's documented rules, but it is not a live comparison
 with GitHub rendering. Markdown source-line links such as `?plain=1#L10` are
-checked against the target file's line range instead. Fragments for other file
-formats and browser text-fragment directives such as `#:~:text=example` are not
-checked. The CommonMark parser also handles tables and footnotes. The
+checked against the target file's line range instead. The checker ignores
+fragments for other file formats. For Markdown links it checks the part before
+the first literal `:~:` and ignores the browser directive that follows.
+An encoded `%3A~%3A` remains part of the anchor.
+
+The CommonMark parser also handles tables and footnotes. The
 checker inspects links and images in footnote text and raw HTML. It checks
 each local image in an `img` or `source` element's `srcset` as well as the
 `img` element's `src`. For duplicate HTML attributes, only the first value
