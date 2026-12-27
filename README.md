@@ -81,13 +81,16 @@ successfully (status `0`) and prints a warning with the location of the
 remaining files. Inspect them before removing them.
 
 The installer stops before copying if the source and destination overlap
-or the destination is a symlink. It scans the destination and its
-subdirectories without following symlinks. It stops if it finds a `.git`
-entry or a mount point, or if it cannot complete the scan. Move nested
-checkouts outside the destination and unmount any files or directories
-mounted there before retrying. On Linux, checking an existing installation
-requires `mountpoint` from util-linux and access to `/proc/self/mountinfo`
-to detect bind mounts even within the same filesystem.
+or the destination is a symlink. It checks the destination and each
+subdirectory for a mount point before listing its contents. It skips
+symlink targets and stops if it finds a `.git` entry or a mount point,
+or if it cannot complete the scan. Move nested checkouts outside the
+destination and unmount any files or directories mounted there before retrying.
+
+The installer accepts both GNU and BSD `stat` syntax. On Linux, checking
+an existing installation requires `findmnt` from util-linux and access
+to `/proc/self/mountinfo`. The installer compares mount IDs to detect
+bind mounts even within the same filesystem.
 
 During an update, the installer records the device and inode numbers of
 the old directory and its contents. It moves the directory aside, verifies

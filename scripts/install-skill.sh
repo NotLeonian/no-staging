@@ -65,66 +65,76 @@ mkdir -p -- "${destination%/*}"
 cd -P -- "${destination%/*}"
 destination=$PWD/no-staging
 
-# Use lstat so a stale symbolic link never identifies its target.
+# Probe the stat on PATH. Both formats report the link itself without -L.
 identity() {
-    if [[ $OSTYPE == linux* ]]; then
-        stat -c '%d:%i' -- "$1"
-    else
-        stat -f '%d:%i' -- "$1"
-    fi
+    local id
+    id=$(stat "$stat_format" '%d:%i' -- "$1") || return 1
+    [[ $id =~ ^-?[0-9]+:[0-9]+$ ]] || return 1
+    printf '%s\n' "$id"
 }
 
-parent_id=$(identity .)
+stat_format=-c
+if ! parent_id=$(identity . 2>/dev/null); then
+    stat_format=-f
+    parent_id=$(identity .) || refuse 'Cannot read device and inode numbers with stat.'
+fi
+
+# Linux bind mounts can share a device number. Compare kernel mount IDs
+# instead of interpreting version-dependent mountpoint exit codes.
+mount_id() {
+    local id
+    if [[ ! -r /proc/self/mountinfo ]] || ! id=$(findmnt -rn -o ID -T "$1") ||
+        [[ ! $id =~ ^[0-9]+$ ]]; then
+        printf 'Could not determine the mount ID of %s.\n' "$1" >&2
+        return 1
+    fi
+    printf '%s\n' "$id"
+}
+
 check_mount() {
-    local path=$1 id=$2 status=0
+    local path=$1 id=$2 mount
     if [[ ${id%%:*} == "${parent_id%%:*}" ]]; then
         [[ $OSTYPE == linux* && ! -L $path ]] || return 0
-        # Linux bind mounts can share the parent device. util-linux returns
-        # 32 for a non-mount; any other error leaves the answer unknown.
-        [[ -r /proc/self/mountinfo ]] && mountpoint -q --nofollow -- "$path" || status=$?
-        if (( status == 32 )); then
-            return 0
-        elif (( status != 0 )); then
-            printf 'Could not determine whether %s is a mount point.\n' "$path" >&2
-            return 1
-        fi
+        mount=$(mount_id "$path") || return 1
+        [[ $mount == "$parent_mount" ]] && return 0
     fi
     printf 'Refusing to replace a mount point at %s.\n' "$path" >&2
     return 1
 }
 
-# Match .git entries of any type without following symbolic links.
-check_for_checkouts() {
-    local directory=$1 git_entry
-    if ! git_entry=$(find -P "$directory" -xdev -iname .git -print -quit); then
-        printf 'Could not inspect %s for Git checkouts.\n' "$directory" >&2
-        return 1
-    fi
-    if [[ -n $git_entry ]]; then
-        printf 'Found Git metadata at %s inside the installation.\n' "${git_entry#"$directory"/}" >&2
-        return 1
-    fi
-}
-
-# Keep the identities from the locked check, before any rename. Later scans
-# must never make a replacement eligible for deletion.
+# Check each directory before listing its immediate children. Only the
+# locked scan records entries for cleanup, in parent-before-child order.
 inspect_tree() {
-    local root=$1 entry id parent
-    check_for_checkouts "$root" || return 1
-    if ! find -P "$root" -xdev -depth -print0 > "$work/entries"; then
-        printf 'Could not inspect %s for mount points.\n' "$root" >&2
-        return 1
-    fi
-    while IFS= read -r -d '' entry; do
-        id=$(identity "$entry") || return 1
-        check_mount "$entry" "$id" || return 1
-        if [[ $2 == record && $entry != "$root" ]]; then
-            parent=$(identity "${entry%/*}") || return 1
-            paths+=("${entry#"$root"/}")
-            ids+=("$id")
-            parents+=("$parent")
+    local root=$1 mode=$2 i directory entry id
+    local -a directories=("$root") directory_ids=("$checked_id")
+    for ((i=0; i<${#directories[@]}; i++)); do
+        directory=${directories[i]}
+        [[ ! -L $directory && -d $directory ]] || return 1
+        [[ $(identity "$directory") == "${directory_ids[i]}" ]] || return 1
+        check_mount "$directory" "${directory_ids[i]}" || return 1
+        if ! find -P "$directory" -mindepth 1 -maxdepth 1 -print0 > "$work/entries"; then
+            printf 'Could not inspect %s.\n' "$directory" >&2
+            return 1
         fi
-    done < "$work/entries"
+        while IFS= read -r -d '' entry; do
+            if [[ ${entry##*/} == .[Gg][Ii][Tt] ]]; then
+                printf 'Found Git metadata at %s inside the installation.\n' "${entry#"$root"/}" >&2
+                return 1
+            fi
+            id=$(identity "$entry") || return 1
+            if [[ ! -L $entry && -d $entry ]]; then
+                directories+=("$entry")
+                directory_ids+=("$id")
+            else
+                check_mount "$entry" "$id" || return 1
+            fi
+            if [[ $mode == record ]]; then
+                paths+=("${entry#"$root"/}")
+                ids+=("$id")
+                parents+=("${directory_ids[i]}")
+            fi
+        done < "$work/entries"
+    done
 }
 
 check_destination() {
@@ -137,6 +147,9 @@ check_destination() {
     fi
     check_directories "$destination"
     check_ancestors "$source_dir" "$destination"
+    if [[ $OSTYPE == linux* ]]; then
+        parent_mount=$(mount_id .) || refuse 'Cannot identify the parent mount.'
+    fi
     checked_id=$(identity "$destination") || refuse 'Cannot identify the destination.'
     inspect_tree "$destination" "$1" || refuse 'Cannot safely replace the destination.'
 }
@@ -191,13 +204,13 @@ remove_previous() (
     local i entry parent name
     [[ $(identity "$previous") == "$checked_id" ]] || return 1
     inspect_tree "$previous" check || return 1
-    # Walk the depth-first list backwards to check parents before children
-    # and keep the whole backup if a replacement is already visible.
-    for ((i=${#paths[@]}-1; i>=0; i--)); do
+    # Verify parents first and keep the whole backup on any mismatch.
+    for ((i=0; i<${#paths[@]}; i++)); do
         [[ $(identity "$previous/${paths[i]}") == "${ids[i]}" ]] || return 1
     done
     mkdir -- "$work/removing" || return 1
-    for ((i=0; i<${#paths[@]}; i++)); do
+    # Remove children before their parents.
+    for ((i=${#paths[@]}-1; i>=0; i--)); do
         entry=$previous/${paths[i]}
         parent=${entry%/*}
         name=./${entry##*/}

@@ -882,7 +882,7 @@ class StandaloneInstallationTests(unittest.TestCase):
             timeout=20,
         )
 
-    def assert_installation_refused(self, root: Path, home: Path) -> None:
+    def assert_installation_refused(self, root: Path, home: Path) -> str:
         # A regression must never run a destructive sync, even on the fixture.
         stub = self.base / "rsync"
         stub.write_text('#!/bin/sh\ntouch "$HOME/rsync-called"\n', encoding="utf-8")
@@ -891,6 +891,7 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Refusing to install", result.stderr)
         self.assertFalse((home / "rsync-called").exists())
+        return result.stderr
 
     def test_installer_rejects_overlap_before_running_rsync(self) -> None:
         for layout in (
@@ -973,30 +974,95 @@ class StandaloneInstallationTests(unittest.TestCase):
         stub.chmod(0o755)
         self.assert_installation_refused(root, home)
 
-    def test_installer_refuses_a_mount_inside_the_destination(self) -> None:
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_probes_stat_syntax_independently_of_the_os(self) -> None:
         root = self.base / "checkout"
-        home = self.base / "home"
-        destination = home / ".agents/skills" / NAME
         self.create_checkout(root)
-        self.create_previous_installation(destination)
-        # No mount privileges required. On Linux, a bind mount can share the
-        # parent device number. On macOS simulate a different device instead.
+        stub = self.base / "stat"
+        for option in ("-c", "-f"):
+            with self.subTest(option=option):
+                home = self.base / f"home{option}"
+                destination = home / ".agents/skills" / NAME
+                # Expose only one syntax, regardless of the host's stat.
+                stub.write_text(
+                    f'#!/bin/bash\n[[ $1 == {option} ]] || exit 1\nshift\n'
+                    'command -p stat -c "$@" 2>/dev/null || command -p stat -f "$@"\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                result = self.run_installer(root, home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (destination / "dangling").symlink_to("missing")
+                result = self.run_installer(root, home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(destination.parent.iterdir()), [destination])
+                self.assertFalse((destination / "dangling").is_symlink())
+
+    def test_installer_rejects_mounts_before_scanning_their_contents(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        # A Linux bind mount can share the parent device number. Elsewhere
+        # simulate a device boundary without needing mount privileges.
         if sys.platform == "linux":
-            stub = self.base / "mountpoint"
+            stub = self.base / "findmnt"
             stub.write_text(
-                '#!/bin/bash\nif [[ ${!#} == */agents ]]; then exit 0; fi\nexit 32\n',
+                '#!/bin/bash\nif [[ ${!#} == "$(cat "$HOME/mount")" ]]; then echo 2; else echo 1; fi\n',
                 encoding="utf-8",
             )
         else:
             stub = self.base / "stat"
             stub.write_text(
                 '#!/bin/bash\n'
-                'if [[ ${!#} == */agents ]]; then echo 999999999:1; exit 0; fi\n'
+                'if [[ ${!#} == "$(cat "$HOME/mount")" ]]; then echo 999999999:1; exit 0; fi\n'
                 'command -p stat "$@"\n',
                 encoding="utf-8",
             )
         stub.chmod(0o755)
-        self.assert_installation_refused(root, home)
+        for location in ("", "agents"):
+            with self.subTest(location=location):
+                home = self.base / f"home-{location}"
+                destination = home / ".agents/skills" / NAME
+                self.create_previous_installation(destination)
+                mount = destination / location
+                (home / "mount").write_text(str(mount), encoding="utf-8")
+                # A checkout search that enters this mount will fail for the wrong reason.
+                (mount / ".git").mkdir()
+                error = self.assert_installation_refused(root, home)
+                self.assertIn("mount point", error)
+                self.assertNotIn("Git metadata", error)
+                self.assert_previous_installation(destination)
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux mount information")
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_legacy_mountpoint_exit_code_does_not_block_updates(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        stub = self.base / "mountpoint"
+        stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
+        self.assertEqual(
+            (destination / "SKILL.md").read_bytes(), self.skill_files["SKILL.md"]
+        )
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires Linux mount information")
+    def test_installer_refuses_unavailable_or_invalid_mount_ids(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        stub = self.base / "findmnt"
+        for response in ("exit 1", "exit 0", "echo invalid"):
+            with self.subTest(response=response):
+                stub.write_text(f"#!/bin/sh\n{response}\n", encoding="utf-8")
+                stub.chmod(0o755)
+                self.assert_installation_refused(root, home)
         self.assert_previous_installation(destination)
 
     def test_installer_rejects_symlinks_in_source_paths(self) -> None:
@@ -1348,12 +1414,12 @@ class StandaloneInstallationTests(unittest.TestCase):
     def test_backup_cleanup_preserves_replacements_at_recorded_paths(self) -> None:
         root = self.base / "checkout"
         self.create_checkout(root)
-        # Replace an inspected path after the final search for .git has returned.
+        # Replace an inspected path after the backup's agents directory was listed.
         stub = self.base / "find"
         stub.write_text(
             '#!/bin/bash\nset -eu\n'
             'command -p find "$@"\n'
-            'if [[ $* == *"/previous/no-staging"* && $* == *"-iname"* &&\n'
+            'if [[ $2 == */previous/no-staging/agents &&\n'
             '      -d $HOME/.agents/skills/no-staging && -e $HOME/incoming ]]; then\n'
             '    for old in "$HOME"/.agents/skills/.no-staging.*/previous/no-staging; do\n'
             '        target="$old/$(cat "$HOME/target")"\n'
