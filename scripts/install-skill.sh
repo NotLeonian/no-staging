@@ -65,10 +65,38 @@ mkdir -p -- "${destination%/*}"
 cd -P -- "${destination%/*}"
 destination=$PWD/no-staging
 
+# Use lstat so a stale symbolic link never identifies its target.
+identity() {
+    if [[ $OSTYPE == linux* ]]; then
+        stat -c '%d:%i' -- "$1"
+    else
+        stat -f '%d:%i' -- "$1"
+    fi
+}
+
+parent_id=$(identity .)
+check_mount() {
+    local path=$1 id=$2 status=0
+    if [[ ${id%%:*} == "${parent_id%%:*}" ]]; then
+        [[ $OSTYPE == linux* && ! -L $path ]] || return 0
+        # Linux bind mounts can share the parent device. util-linux returns
+        # 32 for a non-mount; any other error leaves the answer unknown.
+        [[ -r /proc/self/mountinfo ]] && mountpoint -q --nofollow -- "$path" || status=$?
+        if (( status == 32 )); then
+            return 0
+        elif (( status != 0 )); then
+            printf 'Could not determine whether %s is a mount point.\n' "$path" >&2
+            return 1
+        fi
+    fi
+    printf 'Refusing to replace a mount point at %s.\n' "$path" >&2
+    return 1
+}
+
 # Match .git entries of any type without following symbolic links.
 check_for_checkouts() {
     local directory=$1 git_entry
-    if ! git_entry=$(find -P "$directory" -iname .git -print -quit); then
+    if ! git_entry=$(find -P "$directory" -xdev -iname .git -print -quit); then
         printf 'Could not inspect %s for Git checkouts.\n' "$directory" >&2
         return 1
     fi
@@ -78,7 +106,29 @@ check_for_checkouts() {
     fi
 }
 
+# Keep the identities from the locked check, before any rename. Later scans
+# must never make a replacement eligible for deletion.
+inspect_tree() {
+    local root=$1 entry id parent
+    check_for_checkouts "$root" || return 1
+    if ! find -P "$root" -xdev -depth -print0 > "$work/entries"; then
+        printf 'Could not inspect %s for mount points.\n' "$root" >&2
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        id=$(identity "$entry") || return 1
+        check_mount "$entry" "$id" || return 1
+        if [[ $2 == record && $entry != "$root" ]]; then
+            parent=$(identity "${entry%/*}") || return 1
+            paths+=("${entry#"$root"/}")
+            ids+=("$id")
+            parents+=("$parent")
+        fi
+    done < "$work/entries"
+}
+
 check_destination() {
+    checked_id=
     if [[ -L $destination ]]; then
         refuse 'The destination is a symbolic link.'
     fi
@@ -87,10 +137,9 @@ check_destination() {
     fi
     check_directories "$destination"
     check_ancestors "$source_dir" "$destination"
-    check_for_checkouts "$destination" ||
-        refuse 'Make sure the destination contains no Git checkouts.'
+    checked_id=$(identity "$destination") || refuse 'Cannot identify the destination.'
+    inspect_tree "$destination" "$1" || refuse 'Cannot safely replace the destination.'
 }
-check_destination
 
 # Prepare a complete copy on the same filesystem as the destination.
 work=$(mktemp -d "$PWD/.no-staging.XXXXXXXX")
@@ -98,6 +147,16 @@ prepared=$work/no-staging
 previous=$work/previous/no-staging
 lock=$PWD/.no-staging.lock
 locked=0
+paths=()
+ids=()
+parents=()
+
+move_previous() (
+    cd -P -- "$destination" || return 1
+    [[ $(identity .) == "$checked_id" ]] &&
+        mv -- "$destination" "$work/previous/" &&
+        [[ ! -L $previous && . -ef $previous ]]
+)
 
 # Keep the prepared directory as the working directory so we can verify its
 # identity after the rename. A skipped mv can still return success.
@@ -114,24 +173,48 @@ restore_previous() {
         [[ ! -e $previous && ! -L $previous ]]
 }
 
+# A writer can replace the file between stat and mv. Check the actual file
+# in a private directory before unlinking it, and put it back on failure.
+remove_file() {
+    local name=$1 expected=$2 moved=$work/removing/${1##*/}
+    mv -n -- "$name" "$work/removing/" || return 1
+    if [[ $(identity "$moved") == "$expected" ]] && rm -f -- "$moved"; then
+        return 0
+    fi
+    if ! mv -n -- "$moved" ./ || [[ -e $moved || -L $moved ]]; then
+        printf 'Could not restore %s. Inspect %s.\n' "$name" "$work/removing" >&2
+    fi
+    return 1
+}
+
 remove_previous() (
-    local entry parent name
-    # Record children before parents. A writer with an open directory can
-    # still add names after the last check, so never remove a tree recursively.
-    find -P "$previous" -depth -print0 > "$work/entries" || return 1
-    check_for_checkouts "$previous" || return 1
-    while IFS= read -r -d '' entry; do
+    local i entry parent name
+    [[ $(identity "$previous") == "$checked_id" ]] || return 1
+    inspect_tree "$previous" check || return 1
+    # Walk the depth-first list backwards to check parents before children
+    # and keep the whole backup if a replacement is already visible.
+    for ((i=${#paths[@]}-1; i>=0; i--)); do
+        [[ $(identity "$previous/${paths[i]}") == "${ids[i]}" ]] || return 1
+    done
+    mkdir -- "$work/removing" || return 1
+    for ((i=0; i<${#paths[@]}; i++)); do
+        entry=$previous/${paths[i]}
         parent=${entry%/*}
         name=./${entry##*/}
-        # Work relative to the physical parent, not through a substituted link.
+        # Pin the parent before checking the entry. Never delete through a
+        # replacement directory, even when its physical pathname is identical.
         cd -P -- "$parent" && [[ $PWD == "$parent" ]] || return 1
+        [[ $(identity .) == "${parents[i]}" ]] || return 1
+        check_mount . "${parents[i]}" || return 1
+        [[ $(identity "$name") == "${ids[i]}" ]] || return 1
         if [[ ! -L $name && -d $name ]]; then
             rmdir -- "$name" || return 1
         else
-            rm -f -- "$name" || return 1
+            remove_file "$name" "${ids[i]}" || return 1
         fi
-    done < "$work/entries"
-    [[ ! -e $previous && ! -L $previous ]]
+    done
+    rmdir -- "$work/removing" || return 1
+    [[ $(identity "$previous") == "$checked_id" ]] && rmdir -- "$previous"
 )
 
 remove_work() {
@@ -170,6 +253,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
+check_destination check
 printf '%s\n' "${skill_files[@]}" | rsync -a --files-from=- -- "$source_dir/" "$prepared/"
 check_skill "$prepared"
 for file in "${skill_files[@]}"; do
@@ -180,14 +264,13 @@ done
 # Atomic mkdir serializes the final check, replacement and any rollback.
 mkdir -- "$lock" || refuse "Could not acquire the installation lock at $lock."
 locked=1
-check_destination
-if [[ -d $destination ]]; then
+check_destination record
+if [[ -n $checked_id ]]; then
     mkdir -- "$work/previous"
-    mv -- "$destination" "$work/previous/"
+    move_previous || refuse 'The checked destination could not be moved aside safely.'
     # A writer outside the lock may have changed the tree just before mv.
     # Refuse before publishing so the EXIT trap can restore the moved tree.
-    check_directories "$previous"
-    check_for_checkouts "$previous" ||
+    inspect_tree "$previous" check && [[ $(identity "$previous") == "$checked_id" ]] ||
         refuse 'Cannot safely replace the previous installation.'
 fi
 publish || refuse 'Could not move the prepared skill into place.'

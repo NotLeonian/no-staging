@@ -82,22 +82,25 @@ remaining files. Inspect them before removing them.
 
 The installer stops before copying if the source and destination overlap
 or the destination is a symlink. It scans the destination and its
-subdirectories without following symlinks. If it finds a `.git` entry or
-cannot complete the scan, it stops. Move any nested checkouts outside the
-destination before retrying.
+subdirectories without following symlinks. It stops if it finds a `.git`
+entry or a mount point, or if it cannot complete the scan. Move nested
+checkouts outside the destination and unmount any files or directories
+mounted there before retrying. On Linux, checking an existing installation
+requires `mountpoint` from util-linux and access to `/proc/self/mountinfo`
+to detect bind mounts even within the same filesystem.
 
-During an update, the installer moves the old directory aside and scans
-it again. If it finds a `.git` entry, cannot complete the scan, or cannot
-verify that the prepared directory is now at the installation path, it
+During an update, the installer records the device and inode numbers of
+the old directory and its contents. It moves the directory aside, verifies
+that it moved the directory it inspected, and scans it again. If a check
+fails or the installer cannot verify that the new skill is in place, it
 tries to restore the old directory without overwriting a competing
 installation. If restoration fails, it reports the backup location.
 
-After a successful update, the installer lists the paths in the backup
-and checks once more for `.git`. If it finds a match or the scan fails,
-it keeps the backup and warns you. Otherwise, it removes only the listed
-paths, deleting directories only when empty. If another process adds a
-new path during cleanup, the installer leaves it in place and reports
-where to find the remaining files.
+After a successful update, the installer scans the backup once more.
+It checks each entry and its parent against the recorded identities
+before removal and deletes directories only when empty. If a check fails
+or the installer detects a new or replaced entry, it stops cleanup and
+reports where to find the remaining files.
 
 The source files `SKILL.md` and `agents/openai.yaml` must be regular files.
 Neither the files nor the directories on their paths starting at `plugin/`
