@@ -850,16 +850,25 @@ class RepositoryStructureTests(unittest.TestCase):
     "Requires Bash on POSIX",
 )
 class StandaloneInstallationTests(unittest.TestCase):
+    # Keep installer fixtures independent of the working tree's skill files.
+    skill_files: ClassVar[dict[str, bytes]] = {
+        "SKILL.md": b"---\nname: no-staging\ndescription: Test skill\n---\nTest version\n",
+        "agents/openai.yaml": b"policy:\n  allow_implicit_invocation: false\n",
+    }
+
     def setUp(self) -> None:
         self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
 
     def create_checkout(self, root: Path) -> None:
+        installer = ROOT / INSTALLER
+        self.assertTrue(S_ISDIR(installer.parent.lstat().st_mode))
+        self.assertTrue(S_ISREG(installer.lstat().st_mode))
         (root / INSTALLER).parent.mkdir(parents=True)
-        shutil.copyfile(ROOT / INSTALLER, root / INSTALLER)
+        shutil.copyfile(installer, root / INSTALLER)
         skill = root / SKILL.relative_to(ROOT)
         (skill / "agents").mkdir(parents=True)
-        for name in ("SKILL.md", "agents/openai.yaml"):
-            shutil.copyfile(SKILL / name, skill / name)
+        for name, content in self.skill_files.items():
+            (skill / name).write_bytes(content)
 
     def run_installer(self, root: Path, home: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -869,6 +878,7 @@ class StandaloneInstallationTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            timeout=20,
         )
 
     def assert_installation_refused(self, root: Path, home: Path) -> None:
@@ -991,13 +1001,15 @@ class StandaloneInstallationTests(unittest.TestCase):
     def create_previous_installation(self, destination: Path) -> None:
         (destination / "agents").mkdir(parents=True)
         (destination / "SKILL.md").write_bytes(b"previous version")
-        shutil.copyfile(SKILL_AGENT_CONFIG_PATH, destination / "agents/openai.yaml")
+        (destination / "agents/openai.yaml").write_bytes(
+            self.skill_files["agents/openai.yaml"]
+        )
 
     def assert_previous_installation(self, directory: Path) -> None:
         self.assertEqual((directory / "SKILL.md").read_bytes(), b"previous version")
         self.assertEqual(
             (directory / "agents/openai.yaml").read_bytes(),
-            SKILL_AGENT_CONFIG_PATH.read_bytes(),
+            self.skill_files["agents/openai.yaml"],
         )
 
     def test_incomplete_transfer_never_publishes_a_skill(self) -> None:
@@ -1044,7 +1056,7 @@ class StandaloneInstallationTests(unittest.TestCase):
         stub = self.base / "mv"
         stub.write_text(
             '#!/bin/bash\n'
-            'if [[ ${!#} == "$HOME/.agents/skills/no-staging" && '
+            'if [[ ${!#} == "$HOME/.agents/skills/" && '
             '(! -e $HOME/failed || -e $HOME/block-restore) ]]; then\n'
             '    touch "$HOME/failed"\n    exit 1\nfi\n'
             'command -p mv "$@"\n',
@@ -1065,12 +1077,81 @@ class StandaloneInstallationTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 if block_restore:
                     self.assertFalse(destination.exists())
-                    (backup,) = parent.glob("*/previous")
+                    (backup,) = parent.glob(f"*/previous/{NAME}")
                     self.assertIn(str(backup), result.stderr)
                     self.assert_previous_installation(backup)
                 else:
                     self.assertEqual(list(parent.iterdir()), [destination])
                     self.assert_previous_installation(destination)
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_competing_installer_cannot_publish_during_rename(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        parent = home / ".agents/skills"
+        destination = parent / NAME
+        self.create_checkout(root)
+        # Run a second installer after the last check, just before the first
+        # installer publishes. The redirection also prevents recursive launches.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\n'
+            'if [[ ! -e $HOME/competing.err ]]; then\n'
+            f'    bash "$HOME/../checkout/{INSTALLER}" 2>"$HOME/competing.err"\n'
+            '    echo "$?" > "$HOME/competing.status"\n'
+            'fi\n'
+            'command -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual((home / "competing.status").read_text().strip(), "0")
+        self.assertIn("lock", (home / "competing.err").read_text())
+        self.assertEqual(list(parent.iterdir()), [destination])
+        self.assertEqual(
+            list(destination.rglob("SKILL.md")), [destination / "SKILL.md"]
+        )
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_publish_does_not_move_into_a_newly_created_directory(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        # Simulate a writer that does not use the installer lock.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'dest="$HOME/.agents/skills/no-staging"\n'
+            'mkdir "$dest"\ntouch "$dest/marker"\n'
+            'command -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        result = self.run_installer(root, home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(destination.iterdir()), [destination / "marker"])
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_backup_cleanup_failure_reports_success_and_remaining_files(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        # Simulate the cleanup error even when the runner can write read-only directories.
+        stub = self.base / "rm"
+        stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Installed", result.stderr)
+        (residual,) = [p for p in destination.parent.iterdir() if p != destination]
+        self.assertIn(str(residual), result.stderr)
+        for name, content in self.skill_files.items():
+            self.assertEqual((destination / name).read_bytes(), content)
 
     @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
     def test_installer_synchronizes_a_separate_skill_directory(self) -> None:
@@ -1094,10 +1175,8 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertFalse(link.is_symlink())
         self.assertTrue((root / ".git/HEAD").is_file())
-        for name in ("SKILL.md", "agents/openai.yaml"):
-            self.assertEqual(
-                (destination / name).read_bytes(), (SKILL / name).read_bytes()
-            )
+        for name, content in self.skill_files.items():
+            self.assertEqual((destination / name).read_bytes(), content)
 
 
 class ManifestTests(unittest.TestCase):
@@ -1328,6 +1407,7 @@ class SkillTests(unittest.TestCase):
         self.assertIsNotNone(SEMVER_PATTERN.fullmatch(version_match.group(1)))
 
     def test_skill_requires_explicit_invocation(self):
+        self.assertIn(SKILL_AGENT_CONFIG_PATH, self.paths)
         self.assertEqual(
             SKILL_AGENT_CONFIG_PATH.read_text(encoding="utf-8"),
             (

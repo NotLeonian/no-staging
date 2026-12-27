@@ -73,6 +73,15 @@ If copying or verification fails, the previous installation stays in place.
 If the final rename fails, the installer attempts to restore the previous
 directory and reports its backup location if it cannot restore it.
 
+Only one installer can replace the skill at a time. If another installer
+holds the lock, wait for it to finish and retry. If an interrupted run
+leaves `~/.agents/skills/.no-staging.lock` behind, confirm that no installer
+is running before removing the empty lock directory with `rmdir`.
+
+If the new skill is installed but cleanup fails, the installer exits
+successfully (status `0`) and prints a warning with the location of the
+remaining files. Inspect them before removing them.
+
 The installer stops before copying if the source and destination overlap
 or the destination is a symlink. It scans the destination and its
 subdirectories without following symlinks. If it finds a `.git` entry or

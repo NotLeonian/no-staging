@@ -84,29 +84,48 @@ check_destination
 
 # Prepare a complete copy on the same filesystem as the destination.
 work=$(mktemp -d "$PWD/.no-staging.XXXXXXXX")
+prepared=$work/no-staging
+previous=$work/previous/no-staging
+lock=$PWD/.no-staging.lock
+locked=0
+
+restore_previous() {
+    [[ ! -e $destination && ! -L $destination ]] && mv -- "$previous" "$PWD/"
+}
+
 cleanup() {
     local status=$?
-    if (( status != 0 )) && [[ -d $work/previous ]]; then
-        if [[ -e $destination || -L $destination ]] || ! mv -- "$work/previous" "$destination"; then
-            printf 'Could not restore the previous installation. It remains at %s.\n' "$work/previous" >&2
-            return 1
+    trap '' HUP INT TERM
+    if (( status != 0 )) && [[ -d $previous ]] && ! restore_previous; then
+        printf 'Could not restore the previous installation. It remains at %s.\n' "$previous" >&2
+    elif ! rm -rf -- "$work"; then
+        if (( status == 0 )); then
+            printf 'Installed %s successfully.\n' "$destination" >&2
         fi
+        printf 'Warning: Could not remove all temporary files. Inspect %s.\n' "$work" >&2
     fi
-    rm -rf -- "$work"
+    if (( locked )) && ! rmdir -- "$lock"; then
+        printf 'Warning: Could not remove the installation lock at %s.\n' "$lock" >&2
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-rsync -a -- "$source_dir/" "$work/new/"
-check_skill "$work/new"
+rsync -a -- "$source_dir/" "$prepared/"
+check_skill "$prepared"
 for file in SKILL.md agents/openai.yaml; do
-    cmp -s "$source_dir/$file" "$work/new/$file" ||
+    cmp -s "$source_dir/$file" "$prepared/$file" ||
         refuse "Could not verify the copy of $file."
 done
 
-# The destination may have changed during the transfer.
+# Atomic mkdir serializes the final check, replacement and any rollback.
+mkdir -- "$lock" || refuse "Could not acquire the installation lock at $lock."
+locked=1
 check_destination
 if [[ -d $destination ]]; then
-    mv -- "$destination" "$work/previous"
+    mkdir -- "$work/previous"
+    mv -- "$destination" "$work/previous/"
 fi
-mv -- "$work/new" "$destination"
+# Pass the parent to mv so it never appends a name inside an existing skill.
+mv -- "$prepared" "$PWD/"
