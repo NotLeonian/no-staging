@@ -1012,6 +1012,121 @@ class StandaloneInstallationTests(unittest.TestCase):
             self.skill_files["agents/openai.yaml"],
         )
 
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_restores_checkout_added_just_before_backup(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        incoming = home / "incoming"
+        incoming.mkdir()
+        init_fixture_repository(incoming)
+        (incoming / "notes.txt").write_text("local edits", encoding="utf-8")
+        head = (incoming / ".git/HEAD").read_bytes()
+        # A writer ignoring the lock adds a checkout after the final scan.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ -d $HOME/incoming ]]; then\n'
+            '    command -p mv "$HOME/incoming" "$HOME/.agents/skills/no-staging/backup"\n'
+            'fi\ncommand -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        result = self.run_installer(root, home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".git", result.stderr)
+        self.assert_previous_installation(destination)
+        self.assertEqual((destination / "backup/.git/HEAD").read_bytes(), head)
+        self.assertEqual(
+            (destination / "backup/notes.txt").read_bytes(), b"local edits"
+        )
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_keeps_backup_if_checkout_appears_during_publication(
+        self,
+    ) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        # A process can keep writing in a directory that has been renamed.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'for old in "$HOME"/.agents/skills/.no-staging.*/previous/no-staging; do\n'
+            '    if [[ -d $old ]]; then mkdir "$old/.git"; fi\n'
+            'done\ncommand -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (backup,) = destination.parent.glob(f"*/previous/{NAME}")
+        self.assertIn(str(backup), result.stderr)
+        self.assertTrue((backup / ".git").is_dir())
+        self.assert_previous_installation(backup)
+        self.assertEqual(
+            (destination / "SKILL.md").read_bytes(), self.skill_files["SKILL.md"]
+        )
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_restores_previous_version_if_backup_scan_fails(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        self.create_previous_installation(destination)
+        stub = self.base / "find"
+        stub.write_text(
+            '#!/bin/bash\n'
+            'if [[ ! -d $HOME/.agents/skills/no-staging ]]; then exit 1; fi\n'
+            'command -p find "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        result = self.run_installer(root, home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not inspect", result.stderr)
+        self.assert_previous_installation(destination)
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_copies_only_distributable_files_on_install_and_update(
+        self,
+    ) -> None:
+        root = self.base / "checkout"
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        source = root / SKILL.relative_to(ROOT)
+        (source / ".env").write_text("local settings", encoding="utf-8")
+        (source / "agents/extra.yaml").touch()
+        (source / "backup").mkdir()
+        init_fixture_repository(source / "backup")
+        (source / "alias").symlink_to("SKILL.md")
+
+        for operation in ("install", "update"):
+            with self.subTest(operation=operation):
+                result = self.run_installer(root, home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    {
+                        entry.relative_to(destination).as_posix()
+                        for entry in destination.rglob("*")
+                    },
+                    {"agents", *self.skill_files},
+                )
+                for name, content in self.skill_files.items():
+                    self.assertEqual((destination / name).read_bytes(), content)
+                self.assertTrue((source / "backup/.git/HEAD").is_file())
+
     def test_incomplete_transfer_never_publishes_a_skill(self) -> None:
         root = self.base / "checkout"
         self.create_checkout(root)

@@ -16,6 +16,8 @@ fi
 
 cd -P -- "$(dirname -- "$0")/.."
 source_dir=$PWD/plugin/skills/no-staging
+skill_files=(SKILL.md agents/openai.yaml)
+
 # rsync -a copies links as links. Check each parent before inspecting its children.
 check_directories() {
     local dir
@@ -29,9 +31,9 @@ check_directories() {
 check_skill() {
     local file
     check_directories "$1" "$1/agents"
-    for file in "$1/SKILL.md" "$1/agents/openai.yaml"; do
-        if [[ -L $file || ! -f $file || ! -s $file ]]; then
-            refuse "Expected $file to be a nonempty regular file."
+    for file in "${skill_files[@]}"; do
+        if [[ -L $1/$file || ! -f $1/$file || ! -s $1/$file ]]; then
+            refuse "Expected $1/$file to be a nonempty regular file."
         fi
     done
 }
@@ -63,9 +65,20 @@ mkdir -p -- "${destination%/*}"
 cd -P -- "${destination%/*}"
 destination=$PWD/no-staging
 
-# Never replace a nested checkout. Do not follow destination links.
+# Match .git entries of any type without following symbolic links.
+check_for_checkouts() {
+    local directory=$1 git_entry
+    if ! git_entry=$(find -P "$directory" -iname .git -print -quit); then
+        printf 'Could not inspect %s for Git checkouts.\n' "$directory" >&2
+        return 1
+    fi
+    if [[ -n $git_entry ]]; then
+        printf 'Found Git metadata at %s inside the installation.\n' "${git_entry#"$directory"/}" >&2
+        return 1
+    fi
+}
+
 check_destination() {
-    local git_entry
     if [[ -L $destination ]]; then
         refuse 'The destination is a symbolic link.'
     fi
@@ -74,11 +87,8 @@ check_destination() {
     fi
     check_directories "$destination"
     check_ancestors "$source_dir" "$destination"
-    git_entry=$(find -P "$destination" -iname .git -print -quit) ||
-        refuse 'Could not inspect the entire destination for Git checkouts.'
-    if [[ -n $git_entry ]]; then
-        refuse "Move the Git checkout containing $git_entry to a separate location first."
-    fi
+    check_for_checkouts "$destination" ||
+        refuse 'Make sure the destination contains no Git checkouts.'
 }
 check_destination
 
@@ -96,8 +106,12 @@ restore_previous() {
 cleanup() {
     local status=$?
     trap '' HUP INT TERM
-    if (( status != 0 )) && [[ -d $previous ]] && ! restore_previous; then
+    if (( status != 0 )) && [[ -e $previous || -L $previous ]] && ! restore_previous; then
         printf 'Could not restore the previous installation. It remains at %s.\n' "$previous" >&2
+    elif (( status == 0 )) && [[ -d $previous ]] && ! check_for_checkouts "$previous"; then
+        # A process with an open directory can still write to it after a rename.
+        printf 'Installed %s successfully.\n' "$destination" >&2
+        printf 'Warning: Kept the backup at %s for inspection.\n' "$previous" >&2
     elif ! rm -rf -- "$work"; then
         if (( status == 0 )); then
             printf 'Installed %s successfully.\n' "$destination" >&2
@@ -112,9 +126,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-rsync -a -- "$source_dir/" "$prepared/"
+printf '%s\n' "${skill_files[@]}" | rsync -a --files-from=- -- "$source_dir/" "$prepared/"
 check_skill "$prepared"
-for file in SKILL.md agents/openai.yaml; do
+for file in "${skill_files[@]}"; do
     cmp -s "$source_dir/$file" "$prepared/$file" ||
         refuse "Could not verify the copy of $file."
 done
@@ -126,6 +140,11 @@ check_destination
 if [[ -d $destination ]]; then
     mkdir -- "$work/previous"
     mv -- "$destination" "$work/previous/"
+    # A writer outside the lock may have changed the tree just before mv.
+    # Refuse before publishing so the EXIT trap can restore the moved tree.
+    check_directories "$previous"
+    check_for_checkouts "$previous" ||
+        refuse 'Cannot safely replace the previous installation.'
 fi
 # Pass the parent to mv so it never appends a name inside an existing skill.
 mv -- "$prepared" "$PWD/"

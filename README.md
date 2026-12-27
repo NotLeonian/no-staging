@@ -67,11 +67,9 @@ resolve to a directory.
 
 Back up local edits first. A successful update replaces the entire installed
 directory, including any files you added. The installer uses `rsync` to copy
-the skill to a temporary directory. It compares `SKILL.md` and
-`agents/openai.yaml` with the originals before replacing the installation.
-If copying or verification fails, the previous installation stays in place.
-If the final rename fails, the installer attempts to restore the previous
-directory and reports its backup location if it cannot restore it.
+only `SKILL.md` and `agents/openai.yaml` to a temporary directory and compares
+both files with the originals. If copying or verification fails, the previous
+installation stays in place.
 
 Only one installer can replace the skill at a time. If another installer
 holds the lock, wait for it to finish and retry. If an interrupted run
@@ -87,6 +85,13 @@ or the destination is a symlink. It scans the destination and its
 subdirectories without following symlinks. If it finds a `.git` entry or
 cannot complete the scan, it stops. Move any nested checkouts outside the
 destination before retrying.
+
+During an update, the installer moves the old directory aside and scans
+it again before putting the new skill in place. If it finds a `.git` entry,
+cannot complete the scan, or cannot move the new skill into place, it tries
+to restore the old directory. If restoration fails, it reports the backup
+location. Before deleting the backup, it checks once more and keeps the
+backup with a warning if it finds a `.git` entry or the scan fails.
 
 The source files `SKILL.md` and `agents/openai.yaml` must be regular files.
 Neither the files nor the directories on their paths starting at `plugin/`
