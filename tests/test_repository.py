@@ -940,6 +940,18 @@ class StandaloneInstallationTests(unittest.TestCase):
                 self.assertTrue(marker.exists() or marker.is_symlink())
                 self.assertEqual(edits.read_text(encoding="utf-8"), "local edits")
 
+    def test_installer_refuses_unresolved_parent_traversal(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        home = self.base / "home"
+        destination = home / ".agents/skills" / NAME
+        destination.mkdir(parents=True)
+        init_fixture_repository(destination)
+
+        self.assert_installation_refused(root, home / "missing" / "..")
+        self.assertFalse((home / "missing").exists())
+        self.assertTrue((destination / ".git/HEAD").is_file())
+
     def test_installer_stops_if_destination_scan_fails(self) -> None:
         root = self.base / "checkout"
         self.create_checkout(root)
@@ -975,6 +987,90 @@ class StandaloneInstallationTests(unittest.TestCase):
                 self.assert_installation_refused(root, home)
                 self.assertFalse(policy.is_symlink())
                 self.assertEqual(policy.read_text(encoding="utf-8"), "existing policy")
+
+    def create_previous_installation(self, destination: Path) -> None:
+        (destination / "agents").mkdir(parents=True)
+        (destination / "SKILL.md").write_bytes(b"previous version")
+        shutil.copyfile(SKILL_AGENT_CONFIG_PATH, destination / "agents/openai.yaml")
+
+    def assert_previous_installation(self, directory: Path) -> None:
+        self.assertEqual((directory / "SKILL.md").read_bytes(), b"previous version")
+        self.assertEqual(
+            (directory / "agents/openai.yaml").read_bytes(),
+            SKILL_AGENT_CONFIG_PATH.read_bytes(),
+        )
+
+    def test_incomplete_transfer_never_publishes_a_skill(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        stub = self.base / "rsync"
+        # Even a successful exit must not publish a missing or altered policy.
+        for outcome, finish in (
+            ("failed", "exit 23"),
+            ("missing", "exit 0"),
+            ("altered", 'echo "policy: {}" > "$dest/agents/openai.yaml"'),
+        ):
+            stub.write_text(
+                '#!/bin/bash\nset -eu\ndest=${!#}\nmkdir -p "$dest/agents"\n'
+                f'cp "$(dirname "$0")/checkout/{SKILL.relative_to(ROOT)}/SKILL.md" "$dest/"\n'
+                'touch "$HOME/rsync-called"\n'
+                f"{finish}\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            for updating in (False, True):
+                with self.subTest(outcome=outcome, updating=updating):
+                    home = self.base / f"home-{outcome}-{updating}"
+                    parent = home / ".agents/skills"
+                    parent.mkdir(parents=True)
+                    destination = parent / NAME
+                    if updating:
+                        self.create_previous_installation(destination)
+
+                    result = self.run_installer(root, home)
+                    self.assertTrue((home / "rsync-called").exists(), result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(
+                        list(parent.iterdir()), [destination] if updating else []
+                    )
+                    if updating:
+                        self.assert_previous_installation(destination)
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_preserves_previous_version_if_replacement_fails(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        # Fail the rename into the install location once or on every attempt.
+        stub = self.base / "mv"
+        stub.write_text(
+            '#!/bin/bash\n'
+            'if [[ ${!#} == "$HOME/.agents/skills/no-staging" && '
+            '(! -e $HOME/failed || -e $HOME/block-restore) ]]; then\n'
+            '    touch "$HOME/failed"\n    exit 1\nfi\n'
+            'command -p mv "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+        for block_restore in (False, True):
+            with self.subTest(block_restore=block_restore):
+                home = self.base / f"home-{block_restore}"
+                parent = home / ".agents/skills"
+                destination = parent / NAME
+                self.create_previous_installation(destination)
+                if block_restore:
+                    (home / "block-restore").touch()
+                result = self.run_installer(root, home)
+                self.assertTrue((home / "failed").exists(), result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                if block_restore:
+                    self.assertFalse(destination.exists())
+                    (backup,) = parent.glob("*/previous")
+                    self.assertIn(str(backup), result.stderr)
+                    self.assert_previous_installation(backup)
+                else:
+                    self.assertEqual(list(parent.iterdir()), [destination])
+                    self.assert_previous_installation(destination)
 
     @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
     def test_installer_synchronizes_a_separate_skill_directory(self) -> None:

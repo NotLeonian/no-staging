@@ -62,8 +62,16 @@ separate location before installing.
 
 Run the [installer](scripts/install-skill.sh) from the repository root to
 install or update the skill and its invocation policy in `agents/openai.yaml`.
-Back up local edits first. The script uses `rsync` to overwrite changed
-files and delete files that are absent from the source.
+Use an absolute path for `HOME`. If the path contains `..`, it must already
+resolve to a directory.
+
+Back up local edits first. A successful update replaces the entire installed
+directory, including any files you added. The installer uses `rsync` to copy
+the skill to a temporary directory. It compares `SKILL.md` and
+`agents/openai.yaml` with the originals before replacing the installation.
+If copying or verification fails, the previous installation stays in place.
+If the final rename fails, the installer attempts to restore the previous
+directory and reports its backup location if it cannot restore it.
 
 The installer stops before copying if the source and destination overlap
 or the destination is a symlink. It scans the destination and its
