@@ -1,6 +1,6 @@
 {
 	"name": "no-staging",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Direct Codex to leave Git working-tree changes unstaged.",
 	"author": {
 		"name": "Not_Leonian",
@@ -24,7 +24,7 @@
 		"category": "Productivity",
 		"capabilities": [],
 		"defaultPrompt": [
-			"Use $no-staging for this Git repository and keep all changes unstaged."
+			"$no-staging:no-staging Keep all changes to this Git repository unstaged."
 		]
 	}
 }

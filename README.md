@@ -5,10 +5,9 @@
 `no-staging` is a Codex plugin containing an explicitly invoked Agent Skill for
 Git tasks whose changes must remain unstaged.
 
-When the skill is active, it directs the agent to edit the working tree
-normally while avoiding commands that intentionally change the Git index or
-staging area. The skill is used only when the user explicitly invokes
-`$no-staging`.
+The [skill](plugin/skills/no-staging/SKILL.md) applies only when the user
+explicitly invokes it. It directs the agent to edit the working tree normally
+while avoiding commands that intentionally change the Git index or staging area.
 
 ## Behavior
 
@@ -26,28 +25,97 @@ The restriction applies even to temporary staging.
 
 ## Installation
 
-Clone the repository, register its absolute path as a local marketplace, and
-install the plugin:
+Clone the repository outside `~/.agents/skills/`. If you run Codex on Windows,
+install the [plugin](#plugin) using PowerShell. On macOS and Linux, use Bash
+or Zsh to install either the plugin or the standalone skill.
 
 ```console
 git clone https://github.com/NotLeonian/no-staging.git
-codex plugin marketplace add /absolute/path/to/no-staging
+cd no-staging
+```
+
+### Plugin
+
+Register the repository root as a local marketplace and install the plugin.
+
+```console
+codex plugin marketplace add "$PWD"
 codex plugin add no-staging@no-staging
 ```
 
-Start a new Codex thread after installation so that the skill is loaded.
+Codex copies everything in `plugin/` into its cache, including files ignored
+by Git. Keep local files such as `.env` and `.venv/` outside that directory.
 
-To install only the skill, copy its directory into the local Agent Skills
-directory:
+If you installed version 0.1.0 from a working tree, its cache may contain a
+copy of the entire checkout. After updating the checkout, remove the old
+plugin and reinstall it from the registered marketplace.
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-cp -R /absolute/path/to/no-staging/skills/no-staging "$HOME/.agents/skills/"
+codex plugin remove no-staging@no-staging
+codex plugin add no-staging@no-staging
 ```
+
+### Standalone skill
+
+Use these commands only in a POSIX environment where your shell and Codex
+share the same home directory. If you use WSL, run both in the same WSL
+distribution.
+
+If you run Codex on Windows or cannot create symbolic links, use the
+[plugin](#plugin). By default,
+[Git Bash copies the directory](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)
+when you run `ln -s`, so updates to the checkout would not reach Codex.
+
+Link the skill directory so Codex reads `SKILL.md` and the explicit
+invocation policy in `agents/openai.yaml` directly from the checkout.
+
+If you previously copied the skill or cloned the repository into
+`~/.agents/skills/no-staging/`, move that directory to an
+unused location outside `~/.agents/skills/` first. Keep the entire
+directory, including local edits and any `.git/` directory. If you moved
+a checkout, update it to the latest version before creating the link.
+
+Run these commands once from the repository root. If either `SKILL.md`
+or `agents/openai.yaml` is missing, the commands stop before creating the
+link. If an entry with the same name already exists, `ln` leaves it
+untouched. Skip this step if the link already points to the intended
+skill directory.
+
+```console
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *)
+    skill="$PWD/plugin/skills/no-staging"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+esac
+```
+
+To update the skill, update the checkout in place and start a new Codex
+thread. The link also exposes uncommitted edits. Moving or deleting the
+checkout breaks the link.
 
 ## Usage
 
-Invoke the skill in a Git task:
+After installation, start a new Codex thread, type `$`, and select the skill.
+
+Codex shows the plugin name as a prefix for plugin installations. It can
+also show this prefix when the link points into the plugin directory.
+If you see the prefix, include it in the prompt.
+
+```text
+$no-staging:no-staging
+
+Fix the broken links in README.md and leave the changes unstaged.
+```
+
+If Codex shows the short name, use it as follows.
 
 ```text
 $no-staging
@@ -57,12 +125,12 @@ Make the requested changes, but leave every change unstaged.
 
 The skill is not selected automatically for ordinary Git tasks, requests to
 leave changes unstaged, staging-related risks, or mentions of the skill.
-A natural-language request to use the named skill does not invoke it unless it
-includes `$no-staging`. Discussing, maintaining, installing, or configuring the
-skill does not invoke it.
+A plain-language request alone does not invoke the skill, even if it names
+the skill. Discussing, maintaining, installing, or configuring the skill does
+not invoke it.
 
 If the user requests an action involving staging in a later turn without
-explicitly invoking `$no-staging` again, that instruction takes precedence over
+explicitly invoking the skill again, that instruction takes precedence over
 the skill. The earlier invocation alone does not require separate permission.
 
 ## Limitations
@@ -86,8 +154,8 @@ the skill. The earlier invocation alone does not require separate permission.
   cannot independently block.
 - While the skill is active, a task that inherently requires staging cannot
   proceed until the user gives explicit permission. A later instruction
-  involving staging takes precedence if that turn does not explicitly invoke
-  `$no-staging` again.
+  involving staging takes precedence if the user does not explicitly invoke
+  the skill again in that turn.
 
 Git commands commonly treated as read-only can still invoke FSMonitor, filters,
 external diff helpers, pagers, or other configured programs. They may also
@@ -116,55 +184,54 @@ inspection examples, not enforcement.
 
 ## Repository Validation
 
-Validate the JSON files and inspect the Markdown and skill content before
-publishing:
+Before publishing, check the JSON syntax and look for whitespace errors in
+the working-tree diff.
 
 ```console
-python3 -m json.tool .codex-plugin/plugin.json
+python3 -m json.tool plugin/.codex-plugin/plugin.json
 python3 -m json.tool .agents/plugins/marketplace.json
-python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 git diff --check
 ```
 
-The plugin validator depends on Codex system skill files and their Python
-dependencies. It is optional when those files are unavailable. It also checks
-the bundled skill manifest.
-
-Validation confirms the static plugin and skill structure. It does not
-simulate an agent or prove that an agent will follow the skill correctly.
-
 ## Testing
 
-Run the repository test suite from the root of a Git working tree. The suite
-uses Git and the Python packages pinned in `tests/requirements.txt`. Install
-the packages before running the tests:
+Create and activate a Python 3.13 virtual environment at `.venv` in the
+root of the Git working tree, then run the following commands.
 
 ```console
 python -m pip install --disable-pip-version-check -r tests/requirements.txt
 python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The tests validate the JSON files, cross-check the plugin and marketplace
-metadata, verify skill discovery and the core `no-staging` instructions, and
-verify the Python check configuration. They check local links in tracked and
-non-ignored untracked files with `.md` or `.markdown` filename extensions
-throughout the working tree; extension matching is case-insensitive. For
-hyperlinks to Markdown documents, the tests also verify nonempty fragments
+The tests check that `plugin/` contains only the manifest, skill definition,
+and invocation policy. They validate the JSON files, cross-check the plugin
+and marketplace metadata, verify skill discovery and the core `no-staging`
+instructions, and verify the Python check configuration.
+
+The link checker reads `.md` and `.markdown` files, regardless of case. It
+includes tracked and non-ignored untracked files present in the working tree.
+Local links must point to a tracked or non-ignored untracked file in the
+working tree or a directory containing such a file. The same rule applies
+to symlinks and every intermediate directory.
+Paths beginning with `/` start at the repository root. Use an absolute web
+URL for a route relative to a website's root.
+
+For hyperlinks to Markdown documents, the tests also verify nonempty fragments
 against generated heading anchors and explicit `<a name>` custom anchors.
 Heading anchors are generated locally from GitHub's documented rules for case,
 whitespace, punctuation, markup, and duplicate headings. This is not a live
 comparison with GitHub rendering, so future GitHub changes and uncommon Unicode
 edge cases may differ. GitHub Markdown source-line links such as
 `?plain=1#L10` are checked against the target file's line range instead of its
-heading anchors. Fragments for other file formats and browser text-fragment
-directives such as `#:~:text=example` are outside this check. Paths beginning
-with `/` are treated as local paths relative to the repository root; use an
-absolute web URL for a site-root-relative route.
+heading anchors. The checker skips fragments for other file formats. In a
+Markdown link such as `#setup:~:text=example` or `?plain=1#L10:~:text=example`,
+it checks the anchor or line number before `:~:` and ignores the browser
+directive that follows.
 
-The tests validate the repository structure and static instruction contract;
-they do not simulate an agent or prove that an agent will follow the skill.
-Link parsing follows the CommonMark preset provided by `markdown-it-py`;
-syntax that requires a separate Markdown extension is not enabled.
+The checker uses the CommonMark preset in `markdown-it-py` with tables and
+footnotes enabled. It also checks links and images in raw HTML, including
+local images in `srcset`. The tests do not simulate an agent or prove that
+an agent will follow the skill.
 
 The GitHub Actions workflow runs automatically for pull requests and pushes to
 `main`. Pushes to non-`main` pull request branches therefore produce only the
@@ -186,13 +253,14 @@ no-staging/
 ├── .agents/
 │   └── plugins/
 │       └── marketplace.json
-├── .codex-plugin/
-│   └── plugin.json
-├── skills/
-│   └── no-staging/
-│       ├── agents/
-│       │   └── openai.yaml
-│       └── SKILL.md
+├── plugin/
+│   ├── .codex-plugin/
+│   │   └── plugin.json
+│   └── skills/
+│       └── no-staging/
+│           ├── agents/
+│           │   └── openai.yaml
+│           └── SKILL.md
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

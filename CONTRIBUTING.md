@@ -15,7 +15,7 @@ request.
 
 ## Documentation and Language
 
-`skills/no-staging/SKILL.md` is the authoritative skill definition.
+The [skill definition](plugin/skills/no-staging/SKILL.md) is authoritative.
 
 When changing its behavior:
 
@@ -31,11 +31,21 @@ The plugin manifest and the skill metadata have separate version scopes. Bump
 the plugin version for packaging changes and the skill metadata version for
 changes to its instruction contract. A change may require one or both.
 
+## Packaging
+
+Register the repository root as the marketplace. Keep the plugin manifest
+and the complete skill directory under `plugin/`. Codex copies everything
+in that directory, including Git-ignored files, into its local cache. Keep
+test fixtures, environment files, and development tools outside it. Update
+the expected file set in [the tests](tests/test_repository.py) when adding
+files to the distribution.
+
 ## Testing Changes
 
-Run the repository tests from the root of a Git working tree. The suite uses
-Git and the Python packages pinned in `tests/requirements.txt`. Install the
-packages before running the tests:
+Create a Python 3.13 virtual environment at `.venv` in the root of the Git
+working tree. Activate it with `source .venv/bin/activate` in Bash or Zsh,
+or `.venv\Scripts\Activate.ps1` in PowerShell on Windows. Install the pinned
+packages and run the tests.
 
 ```console
 python -m pip install --disable-pip-version-check -r tests/requirements.txt
@@ -48,20 +58,34 @@ pull-request-triggered run. The workflow can also be dispatched manually. Each
 run installs the pinned packages and runs the same suite on Windows, macOS, and
 Ubuntu with Python 3.13. The suite validates the manifests, their cross-file
 metadata, skill discovery, the core instruction contract, the Python check
-configuration, and local documentation links. The link inventory includes
-tracked and non-ignored untracked files with `.md` or `.markdown` filename
-extensions throughout the working tree; extension matching is case-insensitive.
+configuration, and local documentation links.
+
+The checker reads `.md` and `.markdown` files, matching extensions without
+regard to case. Documents and local targets must belong to the same Git
+inventory. It includes tracked and non-ignored untracked files present in
+the working tree and their parent directories. Every symlink, intermediate
+directory, and final destination must belong to the inventory, even before
+`..`. A trailing slash requires a directory. The checker uses the filesystem
+encoding for Git filenames and percent-encoded local paths. It skips Git
+entries the host cannot decode and reports undecodable local links.
+Paths beginning with `/` start at the repository root. Use an absolute web
+URL for a route relative to a website's root.
+
 For Markdown hyperlink targets, nonempty fragments must match a generated
 heading anchor or an explicit `<a name>` custom anchor. The local heading-anchor
 generator implements GitHub's documented rules, but it is not a live comparison
 with GitHub rendering. Markdown source-line links such as `?plain=1#L10` are
-checked against the target file's line range instead. Fragments for other file
-formats and browser text-fragment directives such as `#:~:text=example` are not
-checked. Paths beginning with `/` are treated as local paths relative to the
-repository root; use an absolute web URL for a site-root-relative route. Link
-parsing uses the CommonMark preset; extensions must be enabled deliberately if
-repository documentation begins to depend on them. The suite does not replace
-the behavioral checks below.
+checked against the target file's line range instead. The checker ignores
+fragments for other file formats. For Markdown links it checks the part before
+the first literal `:~:` and ignores the browser directive that follows.
+An encoded `%3A~%3A` remains part of the anchor.
+
+The CommonMark parser also handles tables and footnotes. The
+checker inspects links and images in footnote text and raw HTML. It checks
+each local image in an `img` or `source` element's `srcset` as well as the
+`img` element's `src`. For duplicate HTML attributes, only the first value
+counts. The checker skips remote URLs and links generated for footnote
+markers. The suite does not replace the behavioral checks below.
 
 The requirements file also pins Ruff, mypy, and Pyright. Run the Python checks
 from the repository root after installing it:
@@ -87,35 +111,31 @@ Test behavioral changes in a disposable Git repository. Confirm that:
 - the agent avoids commands that intentionally modify the index;
 - the agent asks for explicit permission when staging is required while the
   skill is active;
-- a later user instruction involving staging takes precedence when that turn
-  does not explicitly invoke `$no-staging`, without a separate permission
-  request solely because of the earlier invocation; and
+- a later user instruction involving staging takes precedence when the user
+  does not explicitly invoke the skill in that turn, without a separate
+  permission request solely because of the earlier invocation; and
 - the final report distinguishes the agent's actions from pre-existing or
   external staged changes.
 
-For additional validation in a Codex installation that includes the system
-skill scripts and their Python dependencies, run:
+Check the JSON files and the working tree before submitting a change.
 
 ```console
-python3 -m json.tool .codex-plugin/plugin.json
+python3 -m json.tool plugin/.codex-plugin/plugin.json
 python3 -m json.tool .agents/plugins/marketplace.json
-python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py .
 git diff --check
 ```
 
-The plugin validator is optional because it depends on files outside this
-repository. It assumes that the Codex system skills are installed in their
-default location and also checks the bundled skill manifest.
-
-For a local Codex test, register the repository as a marketplace and install
-the plugin:
+For a local Codex test, run these commands from the repository root.
 
 ```console
-codex plugin marketplace add /absolute/path/to/no-staging
+codex plugin marketplace add "$PWD"
 codex plugin add no-staging@no-staging
 ```
 
-Start a new Codex thread before testing an updated installation.
+Start a new Codex thread and invoke `$no-staging:no-staging` for the plugin.
+Follow the [standalone instructions](README.md#standalone-skill) in a
+separate environment. Select the linked skill by the name shown in Codex,
+which may also include the plugin prefix.
 
 ## Pull Requests
 
@@ -131,8 +151,8 @@ The skill governs an agent only while it is active. It does not prohibit human
 contributors from using their normal Git workflow. If you test while the skill
 is active, obtain the required permission before staging or committing. If a
 later turn instructs the agent to stage or commit without explicitly invoking
-`$no-staging` again, that instruction takes precedence over the skill; the
-earlier invocation alone does not require separate permission.
+the skill again, that instruction takes precedence. The earlier invocation
+alone does not require separate permission.
 
 ## License
 
