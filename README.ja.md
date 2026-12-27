@@ -58,17 +58,19 @@ codex plugin add no-staging@no-staging
 
 ### スキルだけをインストールする
 
-スキルだけをインストールする場合も、インストール済みのスキルを更新する場合も、リポジトリのルートで次のコマンドを実行します。
-`agents/openai.yaml` も一緒にコピーします。
-このファイルには、スキルが自動で選択されないようにする設定があります。
+リポジトリは、スキルのインストール先である `~/.agents/skills/no-staging/` の外に置いてください。
+すでにそこにクローンした場合は、インストールする前に `.git/` を含むディレクトリ全体を別の場所へ移してください。
 
-`rsync` は、インストール先で編集したファイルを上書きし、コピー元にないファイルを削除します。
+スキルをインストールまたは更新するには、リポジトリのルートで次の[スクリプト](scripts/install-skill.sh)を実行します。
+スキルが自動で選択されないようにする設定を含む `agents/openai.yaml` も一緒にコピーします。
+
+スクリプトは `rsync` を使って、インストール先で編集したファイルを上書きし、コピー元にないファイルを削除します。
 残したい変更がある場合は、あらかじめバックアップを取ってください。
-インストール先がシンボリックリンクの場合は、このコマンドを実行せずにリンク先を直接更新してください。
+コピー元とインストール先の一方がもう一方を含む場合や、両者が同じディレクトリを指す場合は、コピーを始めずに停止します。
+インストール先がシンボリックリンクの場合や、直下に `.git` がある場合も同様です。
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-rsync -a --checksum --delete plugin/skills/no-staging/ "$HOME/.agents/skills/no-staging/"
+bash scripts/install-skill.sh
 ```
 
 ## 使い方
@@ -211,6 +213,8 @@ no-staging/
 │           ├── agents/
 │           │   └── openai.yaml
 │           └── SKILL.md
+├── scripts/
+│   └── install-skill.sh
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

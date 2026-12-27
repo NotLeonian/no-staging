@@ -56,16 +56,19 @@ codex plugin add no-staging@no-staging
 
 ### Standalone skill
 
-Run these commands from the repository root to install or update the skill,
-including the explicit invocation policy in `agents/openai.yaml`.
+Keep the checkout outside `~/.agents/skills/no-staging/`. If you cloned
+the repository there, move the whole checkout, including `.git/`, to a
+separate location before installing.
 
-Back up any local edits first. The command overwrites changed files and
-deletes files absent from the source. If the destination is a symlink,
-update its target directly instead of running this command.
+Run the [installer](scripts/install-skill.sh) from the repository root to
+install or update the skill and its invocation policy in `agents/openai.yaml`.
+Back up local edits first. The script uses `rsync` to overwrite changed
+files and delete files that are absent from the source. It stops before
+copying if the directories overlap, the destination is a symlink, or it
+contains a `.git` entry.
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-rsync -a --checksum --delete plugin/skills/no-staging/ "$HOME/.agents/skills/no-staging/"
+bash scripts/install-skill.sh
 ```
 
 ## Usage
@@ -225,6 +228,8 @@ no-staging/
 │           ├── agents/
 │           │   └── openai.yaml
 │           └── SKILL.md
+├── scripts/
+│   └── install-skill.sh
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

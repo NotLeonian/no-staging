@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import subprocess
 import tomllib
 import unicodedata
@@ -25,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "no-staging"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+INSTALLER = Path("scripts/install-skill.sh")
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
 MARKETPLACE_PATH = ROOT / ".agents" / "plugins" / "marketplace.json"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
@@ -796,6 +798,7 @@ class RepositoryStructureTests(unittest.TestCase):
             "SECURITY.md",
             "plugin/skills/no-staging/SKILL.md",
             "plugin/skills/no-staging/agents/openai.yaml",
+            INSTALLER,
             "tests/pyproject.toml",
             "tests/requirements.txt",
             "tests/test_repository.py",
@@ -840,6 +843,98 @@ class RepositoryStructureTests(unittest.TestCase):
             (root / ".venv").mkdir()
             with self.assertRaises(AssertionError):
                 self.assert_plugin_contents(root, {manifest})
+
+
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash", path=os.defpath),
+    "Requires Bash on POSIX",
+)
+class StandaloneInstallationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
+
+    def create_checkout(self, root: Path) -> None:
+        (root / INSTALLER).parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / INSTALLER, root / INSTALLER)
+        skill = root / SKILL.relative_to(ROOT)
+        (skill / "agents").mkdir(parents=True)
+        for name in ("SKILL.md", "agents/openai.yaml"):
+            shutil.copyfile(SKILL / name, skill / name)
+
+    def run_installer(self, root: Path, home: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(INSTALLER)],
+            cwd=root,
+            env={"HOME": str(home), "PATH": f"{self.base}:{os.defpath}"},
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_installer_rejects_overlap_before_running_rsync(self) -> None:
+        # A regression must never run a destructive sync, even on the fixture.
+        stub = self.base / "rsync"
+        stub.write_text('#!/bin/sh\ntouch "$HOME/rsync-called"\n', encoding="utf-8")
+        stub.chmod(0o755)
+        for layout in (
+            "checkout",
+            "nested",
+            "aliased parent",
+            "same",
+            "symlink",
+            "reverse",
+        ):
+            with self.subTest(layout=layout):
+                home = self.base / layout
+                home.mkdir()
+                destination = home / ".agents/skills" / NAME
+                root = home / "repo"
+                if layout == "checkout":
+                    root = destination
+                elif layout == "nested":
+                    root = destination / "repo"
+                elif layout == "aliased parent":
+                    (home / ".agents").symlink_to("alias", target_is_directory=True)
+                    root = home / "alias/skills" / NAME / "repo"
+                elif layout == "same":
+                    (home / ".agents").symlink_to(
+                        root / "plugin", target_is_directory=True
+                    )
+                elif layout == "symlink":
+                    destination.parent.mkdir(parents=True)
+                    destination.symlink_to(home / "elsewhere", target_is_directory=True)
+                self.create_checkout(root)
+                init_fixture_repository(root)
+                if layout == "reverse":
+                    home = root / SKILL.relative_to(ROOT)
+
+                result = self.run_installer(root, home)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Refusing to install", result.stderr)
+                self.assertFalse((home / "rsync-called").exists())
+                self.assertTrue((root / ".git/HEAD").is_file())
+                self.assertTrue((root / SKILL.relative_to(ROOT) / "SKILL.md").is_file())
+
+    @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
+    def test_installer_synchronizes_a_separate_skill_directory(self) -> None:
+        root = self.base / "checkout"
+        home = self.base / "test home"
+        destination = home / ".agents/skills" / NAME
+        self.create_checkout(root)
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stale = destination / "agents/stale.txt"
+        stale.touch()
+        installed = destination / "SKILL.md"
+        installed.write_bytes(b"x" * installed.stat().st_size)
+        shutil.copystat(root / SKILL.relative_to(ROOT) / "SKILL.md", installed)
+        result = self.run_installer(root, home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists())
+        for name in ("SKILL.md", "agents/openai.yaml"):
+            self.assertEqual(
+                (destination / name).read_bytes(), (SKILL / name).read_bytes()
+            )
 
 
 class ManifestTests(unittest.TestCase):
@@ -1203,10 +1298,9 @@ class DocumentationTests(unittest.TestCase):
                 self.assertIn('codex plugin marketplace add "$PWD"', commands)
                 self.assertIn(f"codex plugin remove {NAME}@{NAME}", commands)
                 self.assertIn(f"codex plugin add {NAME}@{NAME}", commands)
-                self.assertIn(
-                    f"rsync -a --checksum --delete {SKILL.relative_to(ROOT).as_posix()}/ "
-                    f'"$HOME/.agents/skills/{NAME}/"',
-                    commands,
+                self.assertIn(f"bash {INSTALLER.as_posix()}", commands)
+                self.assertFalse(
+                    any("rsync" in line and "--delete" in line for line in commands)
                 )
                 self.assertIn(f"${NAME}:{NAME}", prompts)
                 self.assertIn(f"${NAME}", prompts)
