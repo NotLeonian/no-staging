@@ -1,26 +1,27 @@
 ---
 name: no-staging
-description: Keep Git working-tree changes unstaged and avoid intentional Git index/staging changes. Use only when the user explicitly invokes `$no-staging`; never infer invocation from an ordinary Git task, a request to leave changes unstaged, or a mention of the skill.
+description: Keep Git working-tree changes unstaged and avoid intentional changes to the Git index. Use only when the user explicitly invokes `$no-staging` for the standalone skill or `$no-staging:no-staging` for the plugin. Never infer invocation from an ordinary Git task, a request to leave changes unstaged, or a mention of the skill.
 metadata:
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
 # No Staging
 
 ## Invocation Requirement
 
-Apply this skill only when the user explicitly invokes `$no-staging`.
+Apply this skill only when the user explicitly invokes `$no-staging` for the
+standalone skill or `$no-staging:no-staging` for the plugin.
 
 Do not infer invocation from an ordinary Git task, a request to leave changes
-unstaged, a staging-related risk, or a mention of the skill. A natural-language
-request to use the named skill does not invoke it unless it includes
-`$no-staging`. Discussing, maintaining, installing, or configuring the skill is
-not an invocation.
+unstaged, a staging-related risk, or a mention of the skill. A plain-language
+request alone does not invoke this skill, even if the user names it.
+Discussing, maintaining, installing, or configuring the skill is not an
+invocation.
 
 Once the skill is explicitly invoked, apply the rules below for the current
 task.
 
-If, in a later turn that does not explicitly invoke `$no-staging`, the user
+If, in a later turn that does not explicitly invoke this skill, the user
 instructs you to perform an action that involves staging, prioritize the user's
 instruction over this skill. Do not require separate permission solely because
 this skill was invoked in an earlier turn.
