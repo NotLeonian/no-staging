@@ -871,11 +871,17 @@ class StandaloneInstallationTests(unittest.TestCase):
             text=True,
         )
 
-    def test_installer_rejects_overlap_before_running_rsync(self) -> None:
+    def assert_installation_refused(self, root: Path, home: Path) -> None:
         # A regression must never run a destructive sync, even on the fixture.
         stub = self.base / "rsync"
         stub.write_text('#!/bin/sh\ntouch "$HOME/rsync-called"\n', encoding="utf-8")
         stub.chmod(0o755)
+        result = self.run_installer(root, home)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing to install", result.stderr)
+        self.assertFalse((home / "rsync-called").exists())
+
+    def test_installer_rejects_overlap_before_running_rsync(self) -> None:
         for layout in (
             "checkout",
             "nested",
@@ -908,12 +914,67 @@ class StandaloneInstallationTests(unittest.TestCase):
                 if layout == "reverse":
                     home = root / SKILL.relative_to(ROOT)
 
-                result = self.run_installer(root, home)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Refusing to install", result.stderr)
-                self.assertFalse((home / "rsync-called").exists())
+                self.assert_installation_refused(root, home)
                 self.assertTrue((root / ".git/HEAD").is_file())
                 self.assertTrue((root / SKILL.relative_to(ROOT) / "SKILL.md").is_file())
+
+    def test_installer_protects_nested_git_entries(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        for kind in ("directory", "file", "symlink"):
+            with self.subTest(kind=kind):
+                home = self.base / kind
+                backup = home / ".agents/skills" / NAME / "backup"
+                backup.mkdir(parents=True)
+                marker = backup / ".git"
+                if kind == "directory":
+                    init_fixture_repository(backup)
+                elif kind == "file":
+                    marker.write_text("gitdir: ../worktrees/backup\n", encoding="utf-8")
+                else:
+                    marker.symlink_to("missing")
+                edits = backup / "notes.txt"
+                edits.write_text("local edits", encoding="utf-8")
+
+                self.assert_installation_refused(root, home)
+                self.assertTrue(marker.exists() or marker.is_symlink())
+                self.assertEqual(edits.read_text(encoding="utf-8"), "local edits")
+
+    def test_installer_stops_if_destination_scan_fails(self) -> None:
+        root = self.base / "checkout"
+        self.create_checkout(root)
+        home = self.base / "home"
+        (home / ".agents/skills" / NAME).mkdir(parents=True)
+        stub = self.base / "find"
+        stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
+        self.assert_installation_refused(root, home)
+
+    def test_installer_rejects_symlinks_in_source_paths(self) -> None:
+        for entry in (
+            PLUGIN_ROOT,
+            SKILL.parent,
+            SKILL,
+            SKILL / "SKILL.md",
+            SKILL / "agents",
+            SKILL_AGENT_CONFIG_PATH,
+        ):
+            with self.subTest(entry=entry.relative_to(ROOT)):
+                home = self.base / entry.name
+                root = home / "checkout"
+                self.create_checkout(root)
+                source = root / entry.relative_to(ROOT)
+                original = root / "original"
+                source.rename(original)
+                source.symlink_to(os.path.relpath(original, source.parent))
+                self.assertTrue(source.exists())
+                policy = home / ".agents/skills" / NAME / "agents/openai.yaml"
+                policy.parent.mkdir(parents=True)
+                policy.write_text("existing policy", encoding="utf-8")
+
+                self.assert_installation_refused(root, home)
+                self.assertFalse(policy.is_symlink())
+                self.assertEqual(policy.read_text(encoding="utf-8"), "existing policy")
 
     @unittest.skipUnless(shutil.which("rsync", path=os.defpath), "Requires rsync")
     def test_installer_synchronizes_a_separate_skill_directory(self) -> None:
@@ -925,12 +986,18 @@ class StandaloneInstallationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         stale = destination / "agents/stale.txt"
         stale.touch()
+        # A stale link to the checkout can be removed without traversing it.
+        init_fixture_repository(root)
+        link = destination / "old-link"
+        link.symlink_to(root, target_is_directory=True)
         installed = destination / "SKILL.md"
         installed.write_bytes(b"x" * installed.stat().st_size)
         shutil.copystat(root / SKILL.relative_to(ROOT) / "SKILL.md", installed)
         result = self.run_installer(root, home)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(stale.exists())
+        self.assertFalse(link.is_symlink())
+        self.assertTrue((root / ".git/HEAD").is_file())
         for name in ("SKILL.md", "agents/openai.yaml"):
             self.assertEqual(
                 (destination / name).read_bytes(), (SKILL / name).read_bytes()

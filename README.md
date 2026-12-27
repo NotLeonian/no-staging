@@ -63,9 +63,17 @@ separate location before installing.
 Run the [installer](scripts/install-skill.sh) from the repository root to
 install or update the skill and its invocation policy in `agents/openai.yaml`.
 Back up local edits first. The script uses `rsync` to overwrite changed
-files and delete files that are absent from the source. It stops before
-copying if the directories overlap, the destination is a symlink, or it
-contains a `.git` entry.
+files and delete files that are absent from the source.
+
+The installer stops before copying if the source and destination overlap
+or the destination is a symlink. It scans the destination and its
+subdirectories without following symlinks. If it finds a `.git` entry or
+cannot complete the scan, it stops. Move any nested checkouts outside the
+destination before retrying.
+
+The source files `SKILL.md` and `agents/openai.yaml` must be regular files.
+Neither the files nor the directories on their paths starting at `plugin/`
+may be symlinks.
 
 ```console
 bash scripts/install-skill.sh
