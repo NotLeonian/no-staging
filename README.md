@@ -25,8 +25,8 @@ The restriction applies even to temporary staging.
 
 ## Installation
 
-Clone the repository and choose either the plugin or the standalone skill.
-The examples use Bash or Zsh.
+Clone the repository outside `~/.agents/skills/` and choose either the
+plugin or the standalone skill. The examples use Bash or Zsh.
 
 ```console
 git clone https://github.com/NotLeonian/no-staging.git
@@ -56,74 +56,36 @@ codex plugin add no-staging@no-staging
 
 ### Standalone skill
 
-Keep the checkout outside `~/.agents/skills/no-staging/`. If you cloned
-the repository there, move the whole checkout, including `.git/`, to a
-separate location before installing.
+Link the skill directory so Codex reads `SKILL.md` and the explicit
+invocation policy in `agents/openai.yaml` directly from the checkout.
+If you cannot create symbolic links, use the plugin.
 
-Run the [installer](scripts/install-skill.sh) from the repository root to
-install or update the skill and its invocation policy in `agents/openai.yaml`.
-Use an absolute path for `HOME`. If the path contains `..`, it must already
-resolve to a directory.
+If you previously copied the skill or cloned the repository into
+`~/.agents/skills/no-staging/`, move that directory to an
+unused location outside `~/.agents/skills/` first. Keep the entire
+directory, including local edits and any `.git/` directory. If you moved
+a checkout, use it from its new location.
 
-Back up local edits first. A successful update replaces the entire installed
-directory, including any files you added. The installer uses `rsync` to copy
-only `SKILL.md` and `agents/openai.yaml` to a temporary directory and compares
-both files with the originals. If copying or verification fails, the previous
-installation stays in place.
-
-Only one installer can replace the skill at a time. If another installer
-holds the lock, wait for it to finish and retry. If an interrupted run
-leaves `~/.agents/skills/.no-staging.lock` behind, confirm that no installer
-is running before removing the empty lock directory with `rmdir`.
-
-If the new skill is installed but cleanup fails, the installer exits
-successfully (status `0`) and prints a warning with the location of the
-remaining files. Inspect them before removing them.
-
-The installer stops before copying if the source and destination overlap
-or the destination is a symlink. It checks the destination and each
-subdirectory for a mount point before listing its contents. It skips
-symlink targets and stops if it finds a `.git` entry or a mount point,
-or if it cannot complete the scan. Move nested checkouts outside the
-destination and unmount any files or directories mounted there before retrying.
-
-The installer accepts both GNU and BSD `stat` syntax. To check for overlap,
-it compares each directory in the installation with the source skill
-directory and its `agents/` subdirectory. This also catches a directory
-bind-mounted at the source. On Linux, checking an existing installation
-requires `findmnt` from util-linux and access to `/proc/self/mountinfo`.
-The installer compares mount IDs to detect bind mounts even within the
-same filesystem.
-
-During an update, the installer records the device and inode numbers of
-the old directory and its contents. It uses `sort -z` to order paths and
-`sha256sum` or `shasum -a 256` to record a SHA-256 checksum for each regular
-file. It moves the directory aside, verifies that it moved the directory
-it inspected, and scans it again. If a check fails or the installer cannot
-verify that the new skill is in place, it tries to restore the old directory
-without overwriting a competing installation. If restoration fails, it
-reports the backup location.
-
-Before deleting anything from the backup, the installer compares the full
-list of paths, device and inode numbers, and checksums with the original
-records. If it detects a change, it keeps the entire backup. During cleanup
-it rechecks each entry and its parent, verifies each regular file's checksum
-again just before deletion, and removes directories only when empty.
-If a check fails during cleanup, the installer stops and reports where
-to find the remaining files.
-
-The source files `SKILL.md` and `agents/openai.yaml` must be regular files.
-Neither the files nor the directories on their paths starting at `plugin/`
-may be symlinks.
+Run these commands once from the repository root. If an entry with the
+same name already exists, `ln` leaves it untouched. Skip this step if the
+link already points to the intended skill directory.
 
 ```console
-bash scripts/install-skill.sh
+mkdir -p "$HOME/.agents/skills"
+ln -s "$PWD/plugin/skills/no-staging" "$HOME/.agents/skills/"
 ```
+
+To update the skill, update the checkout in place and start a new Codex
+thread. The link also exposes uncommitted edits. Moving or deleting the
+checkout breaks the link.
 
 ## Usage
 
-Start a new Codex thread after installation. If you installed the plugin,
-use the qualified name.
+After installation, start a new Codex thread, type `$`, and select the skill.
+
+Codex shows the plugin name as a prefix for plugin installations. It can
+also show this prefix when the link points into the plugin directory.
+If you see the prefix, include it in the prompt.
 
 ```text
 $no-staging:no-staging
@@ -131,7 +93,7 @@ $no-staging:no-staging
 Fix the broken links in README.md and leave the changes unstaged.
 ```
 
-If you installed the standalone skill, use the short name.
+If Codex shows the short name, use it as follows.
 
 ```text
 $no-staging
@@ -277,8 +239,6 @@ no-staging/
 │           ├── agents/
 │           │   └── openai.yaml
 │           └── SKILL.md
-├── scripts/
-│   └── install-skill.sh
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

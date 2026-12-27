@@ -134,7 +134,8 @@ codex plugin add no-staging@no-staging
 
 Start a new Codex thread and invoke `$no-staging:no-staging` for the plugin.
 Follow the [standalone instructions](README.md#standalone-skill) in a
-separate environment to test `$no-staging`.
+separate environment. Select the linked skill by the name shown in Codex,
+which may also include the plugin prefix.
 
 ## Pull Requests
 

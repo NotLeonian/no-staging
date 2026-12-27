@@ -1,6 +1,6 @@
 ---
 name: no-staging
-description: Keep Git working-tree changes unstaged and avoid intentional changes to the Git index. Use only when the user explicitly invokes `$no-staging` for the standalone skill or `$no-staging:no-staging` for the plugin. Never infer invocation from an ordinary Git task, a request to leave changes unstaged, or a mention of the skill.
+description: Keep Git working-tree changes unstaged and avoid intentional changes to the Git index. Use only when the user explicitly invokes `$no-staging` or `$no-staging:no-staging`. Never infer invocation from an ordinary Git task, a request to leave changes unstaged, or a mention of the skill.
 metadata:
   version: "1.2.1"
 ---
@@ -9,8 +9,8 @@ metadata:
 
 ## Invocation Requirement
 
-Apply this skill only when the user explicitly invokes `$no-staging` for the
-standalone skill or `$no-staging:no-staging` for the plugin.
+Apply this skill only when the user explicitly invokes `$no-staging` or
+`$no-staging:no-staging`. Use the name shown by the Codex skill picker.
 
 Do not infer invocation from an ordinary Git task, a request to leave changes
 unstaged, a staging-related risk, or a mention of the skill. A plain-language
