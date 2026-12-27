@@ -26,8 +26,11 @@ NAME = "no-staging"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
 STANDALONE_INSTALL = (
-    'mkdir -p "$HOME/.agents/skills"\n'
-    f'ln -s "$PWD/{SKILL.relative_to(ROOT).as_posix()}" "$HOME/.agents/skills/"'
+    f'skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"\n'
+    'test -f "$skill/SKILL.md" &&\n'
+    '  test -f "$skill/agents/openai.yaml" &&\n'
+    '  mkdir -p "$HOME/.agents/skills" &&\n'
+    '  ln -s "$skill" "$HOME/.agents/skills/"'
 )
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
 MARKETPLACE_PATH = ROOT / ".agents" / "plugins" / "marketplace.json"
@@ -862,7 +865,7 @@ class StandaloneInstallationTests(unittest.TestCase):
     def install(self) -> subprocess.CompletedProcess[str]:
         # Only run the fixed commands checked against both READMEs.
         return subprocess.run(
-            ["/bin/sh", "-ec", STANDALONE_INSTALL],
+            ["/bin/sh", "-c", STANDALONE_INSTALL],
             cwd=self.checkout,
             check=False,
             env={"HOME": str(self.home), "PATH": os.defpath},
@@ -886,6 +889,23 @@ class StandaloneInstallationTests(unittest.TestCase):
             set(self.source.iterdir()),
             {self.source / "SKILL.md", self.source / "agents"},
         )
+
+    def assert_installation_refused(self) -> None:
+        self.assertNotEqual(self.install().returncode, 0)
+        # A dangling symlink would also fail a normal exists() check.
+        self.assertFalse(self.destination.exists(follow_symlinks=False))
+
+    def test_old_skill_layout_requires_an_updated_checkout(self) -> None:
+        self.source.parent.rename(self.checkout / "skills")
+        self.assert_installation_refused()
+
+    def test_missing_skill_definition_prevents_link_creation(self) -> None:
+        (self.source / "SKILL.md").unlink()
+        self.assert_installation_refused()
+
+    def test_missing_invocation_policy_prevents_link_creation(self) -> None:
+        (self.source / "agents/openai.yaml").unlink()
+        self.assert_installation_refused()
 
     def test_existing_copy_survives_migration(self) -> None:
         (self.destination / ".git").mkdir(parents=True)

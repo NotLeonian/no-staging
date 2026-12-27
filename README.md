@@ -64,15 +64,20 @@ If you previously copied the skill or cloned the repository into
 `~/.agents/skills/no-staging/`, move that directory to an
 unused location outside `~/.agents/skills/` first. Keep the entire
 directory, including local edits and any `.git/` directory. If you moved
-a checkout, use it from its new location.
+a checkout, update it to the latest version before creating the link.
 
-Run these commands once from the repository root. If an entry with the
-same name already exists, `ln` leaves it untouched. Skip this step if the
-link already points to the intended skill directory.
+Run these commands once from the repository root. If either `SKILL.md`
+or `agents/openai.yaml` is missing, the commands stop before creating the
+link. If an entry with the same name already exists, `ln` leaves it
+untouched. Skip this step if the link already points to the intended
+skill directory.
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-ln -s "$PWD/plugin/skills/no-staging" "$HOME/.agents/skills/"
+skill="$PWD/plugin/skills/no-staging"
+test -f "$skill/SKILL.md" &&
+  test -f "$skill/agents/openai.yaml" &&
+  mkdir -p "$HOME/.agents/skills" &&
+  ln -s "$skill" "$HOME/.agents/skills/"
 ```
 
 To update the skill, update the checkout in place and start a new Codex

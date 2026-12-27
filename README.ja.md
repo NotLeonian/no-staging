@@ -65,15 +65,19 @@ codex plugin add no-staging@no-staging
 
 `~/.agents/skills/no-staging/` にスキルをコピーしたり、リポジトリをクローンしたりしている場合は、先にそのディレクトリを `~/.agents/skills/` の外に移してください。
 手元で編集したファイルや `.git/` を残すため、移動先には未使用のパスを指定し、ディレクトリごと移します。
+リポジトリを移した場合は、リンクを作成する前に、移動先でリポジトリを最新版に更新してください。
 
 リポジトリのルートで次のコマンドを一度だけ実行します。
-リポジトリを移した場合は、移動先で実行してください。
+`SKILL.md` と `agents/openai.yaml` のどちらかが欠けている場合は、リンクを作成せずに終了します。
 同じ名前のファイルやディレクトリ、リンクがすでにある場合、`ln` は上書きせずに終了します。
 すでに目的のスキルにリンクしている場合は、この手順を省略してください。
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-ln -s "$PWD/plugin/skills/no-staging" "$HOME/.agents/skills/"
+skill="$PWD/plugin/skills/no-staging"
+test -f "$skill/SKILL.md" &&
+  test -f "$skill/agents/openai.yaml" &&
+  mkdir -p "$HOME/.agents/skills" &&
+  ln -s "$skill" "$HOME/.agents/skills/"
 ```
 
 リポジトリを同じ場所で更新すると、新しい Codex スレッドで更新後のスキルを使えます。
