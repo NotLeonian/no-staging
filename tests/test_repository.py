@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import chdir
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
@@ -26,18 +27,26 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "no-staging"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+WINDOWS_SHELL_PATTERNS = ("MINGW*", "MSYS*", "CYGWIN*", "*_NT-*")
 STANDALONE_INSTALL = f"""\
 case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+  {"|".join(WINDOWS_SHELL_PATTERNS)})
     echo "Use the Codex plugin on Windows." >&2
     false
     ;;
-  *)
+  *) true ;;
+esac &&
+case "${{HOME-}}" in
+  /*)
     skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"
     test -f "$skill/SKILL.md" &&
       test -f "$skill/agents/openai.yaml" &&
       mkdir -p "$HOME/.agents/skills" &&
       ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
     ;;
 esac"""
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
@@ -857,6 +866,45 @@ class RepositoryStructureTests(unittest.TestCase):
                 self.assert_plugin_contents(root, {manifest})
 
 
+def is_windows_shell(system: str) -> bool:
+    return any(fnmatchcase(system, pattern) for pattern in WINDOWS_SHELL_PATTERNS)
+
+
+def git_bash_path(git: Path) -> Path:
+    directory = git.resolve().parent
+    root = directory.parent
+    if directory.name.lower() == "bin" and root.name.lower() in {
+        "mingw32",
+        "mingw64",
+        "ucrt64",
+        "clangarm64",
+    }:
+        root = root.parent
+    return root / "usr/bin/bash.exe"
+
+
+def posix_installation_path() -> str:
+    # Preserve search order and anchor relative entries before changing cwd.
+    required = set()
+    for name in ("uname", "mkdir", "ln"):
+        executable = shutil.which(name)
+        if executable is None:
+            raise FileNotFoundError(f"Missing required utility: {name}")
+        required.add(Path(executable).absolute().parent)
+    directories = (Path(entry).absolute() for entry in os.get_exec_path())
+    return os.pathsep.join(str(path) for path in directories if path in required)
+
+
+def supports_standalone_installation() -> bool:
+    if os.name != "posix":
+        return False
+    # Cygwin and MSYS report POSIX. Use the same uname and PATH as install().
+    system = subprocess.check_output(
+        ["uname", "-s"], env={"PATH": posix_installation_path()}, text=True
+    )
+    return not is_windows_shell(system.strip())
+
+
 class StandaloneInstallationCase(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -873,10 +921,12 @@ class StandaloneInstallationCase(unittest.TestCase):
         self, shell: str = "/bin/sh", setup: str = ""
     ) -> subprocess.CompletedProcess[bytes]:
         # Only run the fixed commands checked against both READMEs.
-        env = {"HOME": str(self.home), "PATH": os.defpath}
+        env = {"HOME": str(self.home)}
         if os.name == "nt":
             env["SystemRoot"] = os.environ["SystemRoot"]
             env["PATH"] = str(Path(shell).parent)
+        else:
+            env["PATH"] = posix_installation_path()
         return subprocess.run(
             [shell],
             input=(setup + STANDALONE_INSTALL + "\n").encode(),
@@ -889,24 +939,91 @@ class StandaloneInstallationCase(unittest.TestCase):
 
 
 class GitBashInstallationTests(StandaloneInstallationCase):
+    def test_git_bash_location_for_git_for_windows_layouts(self) -> None:
+        root = self.checkout / "Git"
+        bash = root / "usr/bin/bash.exe"
+        bash.parent.mkdir(parents=True)
+        bash.touch()
+        for directory in (
+            "cmd",
+            "bin",
+            "mingw64/bin",
+            "mingw32/bin",
+            "ucrt64/bin",
+            "clangarm64/bin",
+        ):
+            with self.subTest(directory=directory):
+                git = root / directory / "git.exe"
+                git.parent.mkdir(parents=True)
+                git.touch()
+                self.assertEqual(git_bash_path(git), bash)
+
+    def assert_plugin_recommended(
+        self, result: subprocess.CompletedProcess[bytes]
+    ) -> None:
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"plugin", result.stderr)
+        self.assertFalse(self.destination.parent.exists())
+
     def test_git_bash_recommends_the_plugin_before_creating_files(self) -> None:
         if os.name == "nt":
             git = shutil.which("git")
             if not git:
                 self.fail("Git is required to run the repository tests")
-            bash = Path(git).resolve().parent.parent / "usr/bin/bash.exe"
+            bash = git_bash_path(Path(git))
             if not bash.is_file():
                 self.skipTest("Git Bash is not installed alongside Git")
-            result = self.install(shell=str(bash))
+            self.assert_plugin_recommended(self.install(shell=str(bash)))
+        elif not supports_standalone_installation():
+            self.assert_plugin_recommended(self.install())
         else:
-            result = self.install(setup="uname() { echo MINGW64_NT-10.0; }\n")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"plugin", result.stderr)
-        self.assertFalse(self.destination.parent.exists())
+            for system in (
+                "MINGW64_NT-10.0",
+                "MSYS_NT-10.0",
+                "CYGWIN_NT-10.0",
+                "UCRT64_NT-10.0",
+                "CLANGARM64_NT-10.0",
+            ):
+                with self.subTest(system=system):
+                    self.assertTrue(is_windows_shell(system))
+                    result = self.install(setup=f"uname() {{ echo {system}; }}\n")
+                    self.assert_plugin_recommended(result)
 
 
-@unittest.skipUnless(os.name == "posix", "Requires POSIX symbolic links")
 class StandaloneInstallationTests(StandaloneInstallationCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not supports_standalone_installation():
+            raise unittest.SkipTest(
+                "The standalone installer requires a non-Windows POSIX shell"
+            )
+
+    def test_utilities_outside_default_path_are_available_to_both_checks(self) -> None:
+        system = self.home / "system"
+        files = self.home / "files"
+        system.mkdir()
+        files.mkdir()
+        for directory, name in ((system, "uname"), (files, "mkdir"), (files, "ln")):
+            executable = shutil.which(name)
+            if not executable:
+                self.fail(f"Missing required utility: {name}")
+            (directory / name).symlink_to(Path(executable).absolute())
+
+        search_path = os.pathsep.join((files.name, ".", system.name))
+        with (
+            chdir(self.home),
+            patch.dict(os.environ, PATH=search_path),
+            patch.object(os, "defpath", str(self.home / "empty")),
+        ):
+            self.assertEqual(
+                posix_installation_path().split(os.pathsep), [str(files), str(system)]
+            )
+            self.assertTrue(supports_standalone_installation())
+            result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.destination.is_symlink())
+        self.assertTrue(self.destination.samefile(self.source))
+
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -927,6 +1044,16 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
         self.assertNotEqual(self.install().returncode, 0)
         # A dangling symlink would also fail a normal exists() check.
         self.assertFalse(self.destination.exists(follow_symlinks=False))
+
+    def test_invalid_home_stops_before_creating_directories_or_links(self) -> None:
+        # Never let a regression write to /.agents, even when running as root.
+        probes = "mkdir() { echo mkdir; }\nln() { echo ln; }\n"
+        for setup in ("unset HOME", "HOME=''", "HOME=relative-home"):
+            with self.subTest(setup=setup):
+                result = self.install(setup=f"{probes}{setup}\n")
+                self.assertEqual(result.stdout, b"")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"HOME must be an absolute path", result.stderr)
 
     def test_old_skill_layout_requires_an_updated_checkout(self) -> None:
         self.source.parent.rename(self.checkout / "skills")
