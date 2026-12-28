@@ -2,7 +2,6 @@ import errno
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tomllib
@@ -890,13 +889,18 @@ def posix_installation_path() -> str:
     return os.pathsep.join(str(Path(entry).absolute()) for entry in os.get_exec_path())
 
 
+def posix_installation_env(home: str) -> dict[str, str]:
+    return {"HOME": home, "PATH": posix_installation_path()}
+
+
 def supports_standalone_installation() -> bool:
     if os.name != "posix":
         return False
-    # Cygwin and MSYS report POSIX. Use the same uname and PATH as install().
-    system = subprocess.check_output(
-        ["uname", "-s"], env={"PATH": posix_installation_path()}, text=True
-    )
+    # Cygwin and MSYS report POSIX. Run uname with an isolated HOME like install().
+    with TemporaryDirectory() as home:
+        system = subprocess.check_output(
+            ["uname", "-s"], env=posix_installation_env(home), text=True
+        )
     return not is_windows_shell(system.strip())
 
 
@@ -916,12 +920,14 @@ class StandaloneInstallationCase(unittest.TestCase):
         self, shell: str = "/bin/sh", setup: str = ""
     ) -> subprocess.CompletedProcess[bytes]:
         # Only run the fixed commands checked against both READMEs.
-        env = {"HOME": str(self.home)}
         if os.name == "nt":
-            env["SystemRoot"] = os.environ["SystemRoot"]
-            env["PATH"] = str(Path(shell).parent)
+            env = {
+                "HOME": str(self.home),
+                "SystemRoot": os.environ["SystemRoot"],
+                "PATH": str(Path(shell).parent),
+            }
         else:
-            env["PATH"] = posix_installation_path()
+            env = posix_installation_env(str(self.home))
         return subprocess.run(
             [shell],
             input=(setup + STANDALONE_INSTALL + "\n").encode(),
@@ -993,31 +999,42 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
                 "The standalone installer requires a non-Windows POSIX shell"
             )
 
-    def test_utility_wrappers_can_find_their_interpreter_in_both_checks(self) -> None:
-        tools = self.home / "tools"
-        tools.mkdir()
-        (self.home / "sh").symlink_to("/bin/sh")
-        # Delegate to the caller's tools without finding these wrappers again.
-        original_path = shlex.quote(posix_installation_path())
-        for name in ("uname", "mkdir", "ln"):
-            wrapper = tools / name
-            script = f'#!/usr/bin/env sh\nPATH={original_path}\nexec {name} "$@"\n'
-            wrapper.write_bytes(os.fsencode(script))
-            wrapper.chmod(0o700)
+    def test_platform_check_uses_a_temporary_home(self) -> None:
+        def check_home(command, *, env, text):
+            self.assertIn("HOME", env)
+            home = Path(env["HOME"])
+            self.assertTrue(home.is_absolute())
+            self.assertTrue(home.is_dir())
+            self.assertNotEqual(home, self.home)
+            return "Linux\n"
 
-        search_path = os.pathsep.join((tools.name, "."))
+        with (
+            patch.dict(os.environ, HOME=str(self.home)),
+            patch.object(subprocess, "check_output", side_effect=check_home),
+        ):
+            self.assertTrue(supports_standalone_installation())
+
+    def test_both_checks_preserve_path_for_wrapper_dependencies(self) -> None:
+        # Keep helper directories even if they contain none of uname, mkdir or ln.
+        # Inspect PATH without executing scripts on a potentially noexec filesystem.
+        helpers = self.home / "helpers"
+        helpers.mkdir()
+        original = posix_installation_path()
+        search_path = os.pathsep.join((helpers.name, ".", original))
+        expected = os.pathsep.join((str(helpers), str(self.home), original))
         with (
             chdir(self.home),
             patch.dict(os.environ, PATH=search_path),
             patch.object(os, "defpath", str(self.home / "empty")),
+            patch.object(
+                subprocess, "check_output", wraps=subprocess.check_output
+            ) as probe,
         ):
             self.assertTrue(supports_standalone_installation())
-            result = self.install()
-            self.assertEqual(
-                posix_installation_path().split(os.pathsep),
-                [str(tools), str(self.home)],
-            )
+            self.assertEqual(probe.call_args.kwargs["env"]["PATH"], expected)
+            result = self.install(setup='printf "%s\\n" "$PATH"\n')
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith(os.fsencode(expected) + b"\n"))
         self.assertTrue(self.destination.is_symlink())
         self.assertTrue(self.destination.samefile(self.source))
 
