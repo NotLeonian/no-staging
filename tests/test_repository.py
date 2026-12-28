@@ -887,12 +887,20 @@ def git_bash_path(git: Path) -> Path:
 def posix_installation_path() -> str:
     # Keep interpreters and helpers used by wrappers. Anchor relative entries
     # before running the installer from the temporary checkout.
-    directories = [str(Path(entry).absolute()) for entry in os.get_exec_path()]
+    directories = []
+    for entry in os.get_exec_path():
+        directory = str(Path(entry).absolute())
+        # POSIX PATH cannot escape a colon introduced by the working directory.
+        if os.pathsep not in directory:
+            directories.append(directory)
+
     # Fill gaps in a restricted PATH without taking precedence over caller tools.
-    if any(shutil.which(name) is None for name in ("uname", "mkdir", "ln")):
-        for entry in os.defpath.split(os.pathsep):
-            if entry not in directories:
-                directories.append(entry)
+    path = os.pathsep.join(directories)
+    if all(shutil.which(name, path=path) for name in ("uname", "mkdir", "ln")):
+        return path
+    for entry in os.defpath.split(os.pathsep):
+        if entry not in directories:
+            directories.append(entry)
     return os.pathsep.join(directories)
 
 
@@ -1049,17 +1057,34 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
 
     def test_missing_utility_appends_default_path_after_caller_path(self) -> None:
         # Simulate command lookup without embedding temporary paths in PATH.
-        utilities = {name: f"/tools/{name}" for name in ("uname", "mkdir", "ln")}
-        for missing in utilities:
-            available = utilities.copy()
-            del available[missing]
+        def find_utility(name: str, *, path: str) -> str | None:
+            self.assertEqual(path, "/tools")
+            return None if name == missing else f"/tools/{name}"
+
+        for missing in ("uname", "mkdir", "ln"):
             with (
                 self.subTest(missing=missing),
                 patch.dict(os.environ, PATH="/tools"),
                 patch.object(os, "defpath", "/defaults"),
-                patch.object(shutil, "which", side_effect=available.get),
+                patch.object(shutil, "which", find_utility),
             ):
                 self.assertEqual(posix_installation_path(), "/tools:/defaults")
+
+    def test_colon_in_working_directory_does_not_split_path_entries(self) -> None:
+        original = posix_installation_path()
+        caller = self.home / "review:cwd"
+        caller.mkdir()
+        # These tools are visible via "." but cannot be put on the anchored PATH.
+        for name in ("uname", "mkdir", "ln"):
+            (caller / name).symlink_to(POSIX_INSTALL_SHELL)
+        with chdir(caller), patch.object(os, "defpath", "/defaults"):
+            for path, expected in (
+                (f".:{original}", original),
+                ("bin:.:", "/defaults"),
+                ("", "/defaults"),
+            ):
+                with self.subTest(path=path), patch.dict(os.environ, PATH=path):
+                    self.assertEqual(posix_installation_path(), expected)
 
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
