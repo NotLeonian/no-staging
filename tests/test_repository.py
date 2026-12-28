@@ -4,11 +4,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 import unicodedata
 import unittest
 from collections import deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -16,7 +18,7 @@ from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
 from tempfile import TemporaryDirectory, TemporaryFile
-from typing import ClassVar
+from typing import IO, ClassVar
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, unquote_to_bytes, urlsplit
 
@@ -954,6 +956,42 @@ def supports_standalone_installation() -> bool:
     return not is_windows_shell(system)
 
 
+def read_installation_output(stream: IO[bytes]) -> bytes:
+    # Descendants may still be writing at the inherited file offset. Read only
+    # the bytes present now, without moving that offset or waiting for EOF.
+    fd = stream.fileno()
+    size = os.fstat(fd).st_size
+    if sys.platform == "win32":
+        # Windows TemporaryFile has a name and requires delete sharing on reopen.
+        flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY
+        with os.fdopen(os.open(stream.name, flags), "rb") as reader:
+            return reader.read(size)
+    return os.pread(fd, size, 0)
+
+
+class InstallationOutputTests(unittest.TestCase):
+    def test_snapshot_preserves_the_offset_of_a_concurrent_writer(self) -> None:
+        with (
+            TemporaryFile() as stream,
+            os.fdopen(os.dup(stream.fileno()), "wb", buffering=0) as writer,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            writer.write(b"prefix")
+            fstat = os.fstat
+
+            # Schedule a write between the size check and the read, without sleeps.
+            def append_after_stat(fd: int) -> os.stat_result:
+                stat = fstat(fd)
+                if fd == stream.fileno():
+                    pool.submit(writer.write, b"suffix").result()
+                return stat
+
+            with patch.object(os, "fstat", append_after_stat):
+                self.assertEqual(read_installation_output(stream), b"prefix")
+            self.assertEqual(writer.tell(), len(b"prefixsuffix"))
+            self.assertEqual(read_installation_output(stream), b"prefixsuffix")
+
+
 class StandaloneInstallationCase(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -990,10 +1028,8 @@ class StandaloneInstallationCase(unittest.TestCase):
                 stderr=stderr,
                 timeout=INSTALLATION_TIMEOUT,
             )
-            stdout.seek(0)
-            stderr.seek(0)
-            result.stdout = stdout.read()
-            result.stderr = stderr.read()
+            result.stdout = read_installation_output(stdout)
+            result.stderr = read_installation_output(stderr)
             return result
 
 
