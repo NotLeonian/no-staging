@@ -1026,17 +1026,15 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
             self.assertTrue(supports_standalone_installation())
 
     def test_both_checks_preserve_path_for_wrapper_dependencies(self) -> None:
-        # Keep helper directories even if they contain none of uname, mkdir or ln.
-        # Inspect PATH without executing scripts on a potentially noexec filesystem.
-        helpers = self.home / "helpers"
-        helpers.mkdir()
+        # Anchor relative entries outside TMPDIR, which may contain a colon.
+        # Keep the caller's tools first when running the actual commands.
         original = posix_installation_path()
-        search_path = os.pathsep.join((helpers.name, ".", original))
-        expected = os.pathsep.join((str(helpers), str(self.home), original))
+        search_path = os.pathsep.join((original, "opt/helpers", "opt/tools"))
+        expected = os.pathsep.join((original, "/opt/helpers", "/opt/tools"))
         with (
-            chdir(self.home),
+            chdir("/"),
             patch.dict(os.environ, PATH=search_path),
-            patch.object(os, "defpath", str(self.home / "empty")),
+            patch.object(os, "defpath", "/unused"),
             patch.object(
                 subprocess, "check_output", wraps=subprocess.check_output
             ) as probe,
@@ -1050,26 +1048,18 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
         self.assertTrue(self.destination.samefile(self.source))
 
     def test_missing_utility_appends_default_path_after_caller_path(self) -> None:
-        # Only test command lookup so the temporary filesystem can be noexec.
-        defaults = self.home / "defaults"
-        defaults.mkdir()
-        utilities = ("uname", "mkdir", "ln")
-        for name in utilities:
-            (defaults / name).symlink_to(POSIX_INSTALL_SHELL)
-
+        # Simulate command lookup without embedding temporary paths in PATH.
+        utilities = {name: f"/tools/{name}" for name in ("uname", "mkdir", "ln")}
         for missing in utilities:
-            with self.subTest(missing=missing):
-                tools = self.home / f"without-{missing}"
-                tools.mkdir()
-                for name in utilities:
-                    if name != missing:
-                        (tools / name).symlink_to(POSIX_INSTALL_SHELL)
-                with (
-                    patch.dict(os.environ, PATH=str(tools)),
-                    patch.object(os, "defpath", str(defaults)),
-                ):
-                    path = posix_installation_path()
-                self.assertEqual(path.split(os.pathsep), [str(tools), str(defaults)])
+            available = utilities.copy()
+            del available[missing]
+            with (
+                self.subTest(missing=missing),
+                patch.dict(os.environ, PATH="/tools"),
+                patch.object(os, "defpath", "/defaults"),
+                patch.object(shutil, "which", side_effect=available.get),
+            ):
+                self.assertEqual(posix_installation_path(), "/tools:/defaults")
 
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
@@ -1093,8 +1083,9 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
         self.assertFalse(self.destination.exists(follow_symlinks=False))
 
     def test_invalid_home_stops_before_creating_directories_or_links(self) -> None:
-        # Never let a regression write to /.agents, even when running as root.
-        probes = "mkdir() { echo mkdir; }\nln() { echo ln; }\n"
+        # Keep invalid HOME values away from external wrappers and prevent writes
+        # to /.agents even when running as root.
+        probes = "uname() { echo Linux; }\nmkdir() { echo mkdir; }\nln() { echo ln; }\n"
         for setup in ("unset HOME", "HOME=''", "HOME=relative-home"):
             with self.subTest(setup=setup):
                 result = self.install(setup=f"{probes}{setup}\n")
