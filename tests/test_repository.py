@@ -11,7 +11,7 @@ import unittest
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from html.parser import HTMLParser
@@ -956,26 +956,36 @@ def supports_standalone_installation() -> bool:
     return not is_windows_shell(system)
 
 
-def read_installation_output(stream: IO[bytes]) -> bytes:
-    # Descendants may still be writing at the inherited file offset. Read only
-    # the bytes present now, without moving that offset or waiting for EOF.
-    fd = stream.fileno()
-    size = os.fstat(fd).st_size
-    if sys.platform == "win32":
-        # Windows TemporaryFile has a name and requires delete sharing on reopen.
+@contextmanager
+def installation_output() -> Iterator[tuple[IO[bytes], Callable[[], bytes]]]:
+    """Capture bounded snapshots without moving the offset inherited by writers."""
+    with TemporaryFile() as stream:
+        fd = stream.fileno()
+        if sys.platform != "win32":
+            yield stream, lambda: os.pread(fd, os.fstat(fd).st_size, 0)
+            return
+
+        # O_TEMPORARY shares delete access but also requests deletion on close.
+        # Keep this independent reader open until all snapshots are complete.
         flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY
         with os.fdopen(os.open(stream.name, flags), "rb") as reader:
-            return reader.read(size)
-    return os.pread(fd, size, 0)
+
+            def snapshot() -> bytes:
+                size = os.fstat(fd).st_size
+                reader.seek(0)
+                return reader.read(size)
+
+            yield stream, snapshot
 
 
 class InstallationOutputTests(unittest.TestCase):
     def test_snapshot_preserves_the_offset_of_a_concurrent_writer(self) -> None:
         with (
-            TemporaryFile() as stream,
+            installation_output() as (stream, snapshot),
             os.fdopen(os.dup(stream.fileno()), "wb", buffering=0) as writer,
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
+            self.assertEqual(snapshot(), b"")
             writer.write(b"prefix")
             fstat = os.fstat
 
@@ -987,9 +997,9 @@ class InstallationOutputTests(unittest.TestCase):
                 return stat
 
             with patch.object(os, "fstat", append_after_stat):
-                self.assertEqual(read_installation_output(stream), b"prefix")
+                self.assertEqual(snapshot(), b"prefix")
             self.assertEqual(writer.tell(), len(b"prefixsuffix"))
-            self.assertEqual(read_installation_output(stream), b"prefixsuffix")
+            self.assertEqual(snapshot(), b"prefixsuffix")
 
 
 class StandaloneInstallationCase(unittest.TestCase):
@@ -1017,7 +1027,10 @@ class StandaloneInstallationCase(unittest.TestCase):
         else:
             env = posix_installation_env(str(self.home))
         # A wrapper's background children can keep pipes open after the shell exits.
-        with TemporaryFile() as stdout, TemporaryFile() as stderr:
+        with (
+            installation_output() as (stdout, read_stdout),
+            installation_output() as (stderr, read_stderr),
+        ):
             result = subprocess.run(
                 [shell],
                 input=(setup + STANDALONE_INSTALL + "\n").encode(),
@@ -1028,8 +1041,8 @@ class StandaloneInstallationCase(unittest.TestCase):
                 stderr=stderr,
                 timeout=INSTALLATION_TIMEOUT,
             )
-            result.stdout = read_installation_output(stdout)
-            result.stderr = read_installation_output(stderr)
+            result.stdout = read_stdout()
+            result.stderr = read_stderr()
             return result
 
 
