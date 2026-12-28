@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "no-staging"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+POSIX_INSTALL_SHELL = "/bin/sh"
 WINDOWS_SHELL_PATTERNS = ("MINGW*", "MSYS*", "CYGWIN*", "*_NT-*")
 STANDALONE_INSTALL = f"""\
 case "$(uname -s)" in
@@ -896,10 +897,13 @@ def posix_installation_env(home: str) -> dict[str, str]:
 def supports_standalone_installation() -> bool:
     if os.name != "posix":
         return False
-    # Cygwin and MSYS report POSIX. Run uname with an isolated HOME like install().
+    # Cygwin and MSYS report POSIX. Let the installer shell resolve uname so
+    # it can also run executable shell wrappers without a shebang.
     with TemporaryDirectory() as home:
         system = subprocess.check_output(
-            ["uname", "-s"], env=posix_installation_env(home), text=True
+            [POSIX_INSTALL_SHELL, "-c", "uname -s"],
+            env=posix_installation_env(home),
+            text=True,
         )
     return not is_windows_shell(system.strip())
 
@@ -917,7 +921,7 @@ class StandaloneInstallationCase(unittest.TestCase):
         self.destination = self.home / ".agents/skills" / NAME
 
     def install(
-        self, shell: str = "/bin/sh", setup: str = ""
+        self, shell: str = POSIX_INSTALL_SHELL, setup: str = ""
     ) -> subprocess.CompletedProcess[bytes]:
         # Only run the fixed commands checked against both READMEs.
         if os.name == "nt":
@@ -999,8 +1003,9 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
                 "The standalone installer requires a non-Windows POSIX shell"
             )
 
-    def test_platform_check_uses_a_temporary_home(self) -> None:
-        def check_home(command, *, env, text):
+    def test_platform_check_uses_the_installer_shell_and_a_temporary_home(self) -> None:
+        def check_probe(command, *, env, text):
+            self.assertEqual(command, [POSIX_INSTALL_SHELL, "-c", "uname -s"])
             self.assertIn("HOME", env)
             home = Path(env["HOME"])
             self.assertTrue(home.is_absolute())
@@ -1010,7 +1015,7 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
 
         with (
             patch.dict(os.environ, HOME=str(self.home)),
-            patch.object(subprocess, "check_output", side_effect=check_home),
+            patch.object(subprocess, "check_output", side_effect=check_probe),
         ):
             self.assertTrue(supports_standalone_installation())
 
