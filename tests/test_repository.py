@@ -4,19 +4,21 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 import unicodedata
 import unittest
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import chdir
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir, contextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
-from tempfile import TemporaryDirectory
-from typing import ClassVar
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import IO, ClassVar
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, unquote_to_bytes, urlsplit
 
@@ -899,10 +901,20 @@ def posix_installation_path() -> str:
     # before running the installer from the temporary checkout.
     directories = []
     for entry in os.get_exec_path():
-        directory = str(Path(entry).absolute())
-        # POSIX PATH cannot escape a colon introduced by the working directory.
-        if os.pathsep not in directory:
-            directories.append(directory)
+        directory = Path(entry).absolute()
+        # A symlink or ".." can lead out of a directory containing a colon.
+        # Preserve the original spelling whenever PATH can represent it.
+        if os.pathsep in str(directory):
+            # Even strict resolution can collapse "locked/.." without checking
+            # whether the caller has search permission on "locked".
+            if not os.access(directory, os.X_OK):
+                continue
+            try:
+                directory = directory.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+        if os.pathsep not in str(directory):
+            directories.append(str(directory))
 
     # Fill gaps in a restricted PATH without taking precedence over caller tools.
     path = os.pathsep.join(directories)
@@ -944,6 +956,52 @@ def supports_standalone_installation() -> bool:
     return not is_windows_shell(system)
 
 
+@contextmanager
+def installation_output() -> Iterator[tuple[IO[bytes], Callable[[], bytes]]]:
+    """Capture bounded snapshots without moving the offset inherited by writers."""
+    with TemporaryFile() as stream:
+        fd = stream.fileno()
+        if sys.platform != "win32":
+            yield stream, lambda: os.pread(fd, os.fstat(fd).st_size, 0)
+            return
+
+        # O_TEMPORARY shares delete access but also requests deletion on close.
+        # Keep this independent reader open until all snapshots are complete.
+        flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY
+        with os.fdopen(os.open(stream.name, flags), "rb") as reader:
+
+            def snapshot() -> bytes:
+                size = os.fstat(fd).st_size
+                reader.seek(0)
+                return reader.read(size)
+
+            yield stream, snapshot
+
+
+class InstallationOutputTests(unittest.TestCase):
+    def test_snapshot_preserves_the_offset_of_a_concurrent_writer(self) -> None:
+        with (
+            installation_output() as (stream, snapshot),
+            os.fdopen(os.dup(stream.fileno()), "wb", buffering=0) as writer,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            self.assertEqual(snapshot(), b"")
+            writer.write(b"prefix")
+            fstat = os.fstat
+
+            # Schedule a write between the size check and the read, without sleeps.
+            def append_after_stat(fd: int) -> os.stat_result:
+                stat = fstat(fd)
+                if fd == stream.fileno():
+                    pool.submit(writer.write, b"suffix").result()
+                return stat
+
+            with patch.object(os, "fstat", append_after_stat):
+                self.assertEqual(snapshot(), b"prefix")
+            self.assertEqual(writer.tell(), len(b"prefixsuffix"))
+            self.assertEqual(snapshot(), b"prefixsuffix")
+
+
 class StandaloneInstallationCase(unittest.TestCase):
     def setUp(self) -> None:
         base = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -968,15 +1026,24 @@ class StandaloneInstallationCase(unittest.TestCase):
             }
         else:
             env = posix_installation_env(str(self.home))
-        return subprocess.run(
-            [shell],
-            input=(setup + STANDALONE_INSTALL + "\n").encode(),
-            cwd=self.checkout,
-            check=False,
-            env=env,
-            capture_output=True,
-            timeout=INSTALLATION_TIMEOUT,
-        )
+        # A wrapper's background children can keep pipes open after the shell exits.
+        with (
+            installation_output() as (stdout, read_stdout),
+            installation_output() as (stderr, read_stderr),
+        ):
+            result = subprocess.run(
+                [shell],
+                input=(setup + STANDALONE_INSTALL + "\n").encode(),
+                cwd=self.checkout,
+                check=False,
+                env=env,
+                stdout=stdout,
+                stderr=stderr,
+                timeout=INSTALLATION_TIMEOUT,
+            )
+            result.stdout = read_stdout()
+            result.stderr = read_stderr()
+            return result
 
 
 class GitBashInstallationTests(StandaloneInstallationCase):
@@ -1149,6 +1216,59 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
             ):
                 with self.subTest(path=path), patch.dict(os.environ, PATH=path):
                     self.assertEqual(posix_installation_path(), expected)
+
+    def test_relative_path_can_leave_a_directory_containing_a_colon(self) -> None:
+        caller = self.home / "review:cwd/checkout"
+        caller.mkdir(parents=True)
+        # Resolve outside TMPDIR even if TMPDIR itself contains a colon.
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        (caller / "jump").symlink_to(tools, target_is_directory=True)
+        (caller / "loop").symlink_to("loop")
+        original = posix_installation_path()
+        path = os.pathsep.join(
+            ("../../tools", "jump/..", "../../missing/../tools", "loop", original)
+        )
+        with chdir(caller), patch.dict(os.environ, PATH=path):
+            self.assertEqual(
+                posix_installation_path(),
+                os.pathsep.join((str(tools), str(tools.parent), original)),
+            )
+
+    def test_path_resolution_respects_intermediate_search_permissions(self) -> None:
+        caller = self.home / "review:cwd"
+        locked = caller / "locked"
+        locked.mkdir(parents=True)
+        self.addCleanup(locked.chmod, 0o700)
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        original = posix_installation_path()
+        with (
+            chdir(caller),
+            patch.dict(os.environ, PATH=f"locked/../../tools:{original}"),
+        ):
+            locked.chmod(0o100)
+            self.assertEqual(posix_installation_path(), f"{tools}:{original}")
+            locked.chmod(0)
+            if os.access(locked, os.X_OK):
+                self.skipTest("The current user can search a mode-000 directory")
+            self.assertEqual(posix_installation_path(), original)
+
+    def test_install_captures_output_without_waiting_for_pipe_eof(self) -> None:
+        # Check the output descriptors without starting a long-lived background job.
+        run = subprocess.run
+
+        def check_output(command, **kwargs):
+            for stream in ("stdout", "stderr"):
+                self.assertIn(stream, kwargs)
+                self.assertTrue(S_ISREG(os.fstat(kwargs[stream].fileno()).st_mode))
+            return run(command, **kwargs)
+
+        with patch.object(subprocess, "run", check_output):
+            result = self.install(setup="echo out\necho err >&2\nexit 7\n")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"out\n")
+        self.assertEqual(result.stderr, b"err\n")
 
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
