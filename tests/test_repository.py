@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -884,15 +885,9 @@ def git_bash_path(git: Path) -> Path:
 
 
 def posix_installation_path() -> str:
-    # Preserve search order and anchor relative entries before changing cwd.
-    required = set()
-    for name in ("uname", "mkdir", "ln"):
-        executable = shutil.which(name)
-        if executable is None:
-            raise FileNotFoundError(f"Missing required utility: {name}")
-        required.add(Path(executable).absolute().parent)
-    directories = (Path(entry).absolute() for entry in os.get_exec_path())
-    return os.pathsep.join(str(path) for path in directories if path in required)
+    # Keep interpreters and helpers used by wrappers. Anchor relative entries
+    # before running the installer from the temporary checkout.
+    return os.pathsep.join(str(Path(entry).absolute()) for entry in os.get_exec_path())
 
 
 def supports_standalone_installation() -> bool:
@@ -998,28 +993,30 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
                 "The standalone installer requires a non-Windows POSIX shell"
             )
 
-    def test_utilities_outside_default_path_are_available_to_both_checks(self) -> None:
-        system = self.home / "system"
-        files = self.home / "files"
-        system.mkdir()
-        files.mkdir()
-        for directory, name in ((system, "uname"), (files, "mkdir"), (files, "ln")):
-            executable = shutil.which(name)
-            if not executable:
-                self.fail(f"Missing required utility: {name}")
-            (directory / name).symlink_to(Path(executable).absolute())
+    def test_utility_wrappers_can_find_their_interpreter_in_both_checks(self) -> None:
+        tools = self.home / "tools"
+        tools.mkdir()
+        (self.home / "sh").symlink_to("/bin/sh")
+        # Delegate to the caller's tools without finding these wrappers again.
+        original_path = shlex.quote(posix_installation_path())
+        for name in ("uname", "mkdir", "ln"):
+            wrapper = tools / name
+            script = f'#!/usr/bin/env sh\nPATH={original_path}\nexec {name} "$@"\n'
+            wrapper.write_bytes(os.fsencode(script))
+            wrapper.chmod(0o700)
 
-        search_path = os.pathsep.join((files.name, ".", system.name))
+        search_path = os.pathsep.join((tools.name, "."))
         with (
             chdir(self.home),
             patch.dict(os.environ, PATH=search_path),
             patch.object(os, "defpath", str(self.home / "empty")),
         ):
-            self.assertEqual(
-                posix_installation_path().split(os.pathsep), [str(files), str(system)]
-            )
             self.assertTrue(supports_standalone_installation())
             result = self.install()
+            self.assertEqual(
+                posix_installation_path().split(os.pathsep),
+                [str(tools), str(self.home)],
+            )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.destination.is_symlink())
         self.assertTrue(self.destination.samefile(self.source))
