@@ -887,7 +887,13 @@ def git_bash_path(git: Path) -> Path:
 def posix_installation_path() -> str:
     # Keep interpreters and helpers used by wrappers. Anchor relative entries
     # before running the installer from the temporary checkout.
-    return os.pathsep.join(str(Path(entry).absolute()) for entry in os.get_exec_path())
+    directories = [str(Path(entry).absolute()) for entry in os.get_exec_path()]
+    # Fill gaps in a restricted PATH without taking precedence over caller tools.
+    if any(shutil.which(name) is None for name in ("uname", "mkdir", "ln")):
+        for entry in os.defpath.split(os.pathsep):
+            if entry not in directories:
+                directories.append(entry)
+    return os.pathsep.join(directories)
 
 
 def posix_installation_env(home: str) -> dict[str, str]:
@@ -1042,6 +1048,28 @@ class StandaloneInstallationTests(StandaloneInstallationCase):
         self.assertTrue(result.stdout.startswith(os.fsencode(expected) + b"\n"))
         self.assertTrue(self.destination.is_symlink())
         self.assertTrue(self.destination.samefile(self.source))
+
+    def test_missing_utility_appends_default_path_after_caller_path(self) -> None:
+        # Only test command lookup so the temporary filesystem can be noexec.
+        defaults = self.home / "defaults"
+        defaults.mkdir()
+        utilities = ("uname", "mkdir", "ln")
+        for name in utilities:
+            (defaults / name).symlink_to(POSIX_INSTALL_SHELL)
+
+        for missing in utilities:
+            with self.subTest(missing=missing):
+                tools = self.home / f"without-{missing}"
+                tools.mkdir()
+                for name in utilities:
+                    if name != missing:
+                        (tools / name).symlink_to(POSIX_INSTALL_SHELL)
+                with (
+                    patch.dict(os.environ, PATH=str(tools)),
+                    patch.object(os, "defpath", str(defaults)),
+                ):
+                    path = posix_installation_path()
+                self.assertEqual(path.split(os.pathsep), [str(tools), str(defaults)])
 
     def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
         result = self.install()
